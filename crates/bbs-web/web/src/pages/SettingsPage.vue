@@ -577,10 +577,29 @@ const MESHTASTIC_REGIONS = [
   { value: 12, label: 'TH: Thailand 920–925 MHz' },
   { value: 13, label: 'LORA_24: 2.4 GHz (SX128x)' },
   { value: 14, label: 'UA_433: Ukraine 433 MHz' },
-  { value: 15, label: 'UA_868: Ukraine 868 MHz' },
+  { value: 15, label: 'UA_868: Ukraine 868 MHz (deprecated in firmware 2.8)' },
   { value: 16, label: 'MY_433: Malaysia 433 MHz' },
   { value: 17, label: 'MY_919: Malaysia 919 MHz' },
   { value: 18, label: 'SG_923: Singapore 923 MHz' },
+  { value: 19, label: 'PH_433: Philippines 433MHz' },
+  { value: 20, label: 'PH_868: Philippines 868MHz' },
+  { value: 21, label: 'PH_915: Philippines 915MHz' },
+  { value: 22, label: 'ANZ_433: Australia / New Zealand 433MHz' },
+  { value: 23, label: 'KZ_433: Kazakhstan 433MHz' },
+  { value: 24, label: 'KZ_863: Kazakhstan 863MHz' },
+  { value: 25, label: 'NP_865: Nepal 865MHz' },
+  { value: 26, label: 'BR_902: Brazil 902MHz' },
+  { value: 27, label: 'ITU1_2M: ITU Region 1 / Amateur 2m' },
+  { value: 28, label: 'ITU2_2M: ITU Region 2 / Amateur 2m' },
+  { value: 29, label: 'EU_866: European Union 866MHz' },
+  { value: 30, label: 'EU_874: European Union 874MHz' },
+  { value: 31, label: 'EU_917: European Union 917MHz' },
+  { value: 32, label: 'EU_N_868: European Union 868MHz (Narrow)' },
+  { value: 33, label: 'ITU3_2M: ITU Region 3 / Amateur 2m' },
+  { value: 34, label: 'ITU1_70CM: ITU Region 1 / Amateur 70cm' },
+  { value: 35, label: 'ITU2_70CM: ITU Region 2 / Amateur 70cm' },
+  { value: 36, label: 'ITU3_70CM: ITU Region 3 / Amateur 70cm' },
+  { value: 37, label: 'ITU2_125CM: ITU Region 2 / Amateur 1.25m' },
 ]
 
 const MESHTASTIC_PRESETS = [
@@ -664,6 +683,13 @@ const meshtasticDeviceUsePreset = ref(true)
 // custom mode would knock it off the mesh (#418). The server refuses that too.
 const meshtasticCustomAvailable = computed(
   () => meshtasticRadioLoaded.value && !meshtasticDeviceUsePreset.value,
+)
+
+// UNSET stops the radio transmitting, so it is offered only as the disabled
+// current value when the radio reports it. A save then keeps the radio's region
+// (the transport never writes region 0).
+const meshtasticRegionOptions = computed(() =>
+  MESHTASTIC_REGIONS.filter(r => r.value !== 0 || meshtasticRegion.value === 0),
 )
 
 // Value of the "Modem preset" dropdown entry that means "keep the device's
@@ -1493,7 +1519,12 @@ chmod g+w {{ configFile }}</pre>
                 v-if="!MESHTASTIC_REGIONS.some(r => r.value === meshtasticRegion)"
                 :value="meshtasticRegion"
               >Unknown region ({{ meshtasticRegion }})</option>
-              <option v-for="r in MESHTASTIC_REGIONS" :key="r.value" :value="r.value">
+              <option
+                v-for="r in meshtasticRegionOptions"
+                :key="r.value"
+                :value="r.value"
+                :disabled="r.value === 0"
+              >
                 {{ r.label }}
               </option>
             </select>
@@ -1552,8 +1583,11 @@ chmod g+w {{ configFile }}</pre>
               <template v-else-if="meshtasticDerivedFreq !== null">
                 Derived from region + {{ meshtasticUsePreset ? 'preset' : 'bandwidth' }}. Edit to override.
               </template>
-              <template v-else>
+              <template v-else-if="meshtasticRegion === 0">
                 Select a region to see the operating frequency.
+              </template>
+              <template v-else>
+                The operating frequency isn't shown for this region.
               </template>
             </p>
           </div>

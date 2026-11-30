@@ -2,8 +2,11 @@
 //!
 //! These structs intentionally cover only the fields Supply Drop needs for
 //! direct text messages, node adverts, config startup, and outbound replies.
-//! Unknown protobuf fields are ignored by `prost`, so newer firmware can add
-//! fields without breaking this transport.
+//! Unknown protobuf fields are dropped by `prost` on decode, so newer
+//! firmware can add fields without breaking reads. Messages the transport
+//! reads, edits and writes back to the device (`LoRaConfig`, `DeviceConfig`)
+//! must model every upstream field, or each write resets the missing ones
+//! (supply-drop-bbs-wat8.1).
 
 use prost::{Message, Oneof};
 
@@ -501,14 +504,33 @@ pub struct LoRaConfig {
     pub tx_power: i32,
     #[prost(uint32, tag = "11")]
     pub channel_num: u32,
+    /// Override the region's duty-cycle limit.
+    #[prost(bool, tag = "12")]
+    pub override_duty_cycle: bool,
     /// SX126x RX boosted gain — improves receive sensitivity on SX126x radios.
     #[prost(bool, tag = "13")]
     pub sx126x_rx_boosted_gain: bool,
     #[prost(float, tag = "14")]
     pub override_frequency: f32,
+    /// Disable the PA cooling fan.
+    #[prost(bool, tag = "15")]
+    pub pa_fan_disabled: bool,
+    /// Node numbers whose packets the radio ignores.
+    #[prost(uint32, repeated, tag = "103")]
+    pub ignore_incoming: Vec<u32>,
     /// Ignore packets that arrived over MQTT.
     #[prost(bool, tag = "104")]
     pub ignore_mqtt: bool,
+    /// Whether this node's packets may be uplinked to MQTT.
+    #[prost(bool, tag = "105")]
+    pub config_ok_to_mqtt: bool,
+    /// Front-end module LNA mode (`FEM_LNA_Mode` enum).
+    #[prost(int32, tag = "106")]
+    pub fem_lna_mode: i32,
+    #[prost(bool, tag = "107")]
+    pub serial_hal_only: bool,
+    #[prost(bool, tag = "108")]
+    pub transparent_mode: bool,
 }
 
 // ── Admin packet helpers ──────────────────────────────────────────────────────

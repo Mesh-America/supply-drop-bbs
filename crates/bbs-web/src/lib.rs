@@ -3701,6 +3701,25 @@ fn meshtastic_region_name(n: i32) -> Option<&'static str> {
         16 => "MY_433",
         17 => "MY_919",
         18 => "SG_923",
+        19 => "PH_433",
+        20 => "PH_868",
+        21 => "PH_915",
+        22 => "ANZ_433",
+        23 => "KZ_433",
+        24 => "KZ_863",
+        25 => "NP_865",
+        26 => "BR_902",
+        27 => "ITU1_2M",
+        28 => "ITU2_2M",
+        29 => "EU_866",
+        30 => "EU_874",
+        31 => "EU_917",
+        32 => "EU_N_868",
+        33 => "ITU3_2M",
+        34 => "ITU1_70CM",
+        35 => "ITU2_70CM",
+        36 => "ITU3_70CM",
+        37 => "ITU2_125CM",
         _ => return None,
     })
 }
@@ -4021,18 +4040,22 @@ async fn api_patch_meshtastic_radio_config(
                 .into_response(),
             }
         }
-        Err(HostError::NotSupported(_)) | Err(HostError::Internal(_)) => {
-            // Transport not connected — that's OK if we saved to config.
+        Err(e @ (HostError::NotSupported(_) | HostError::Internal(_))) => {
+            // The radio didn't take the write now (not connected, still
+            // syncing, or the transport refused it) — that's OK if we saved
+            // to config. Say why, rather than always blaming the connection.
             if saved.unwrap_or(false) {
                 Json(serde_json::json!({
                     "ok": true,
                     "saved": true,
                     "applied": false,
                     "confirmed": false,
-                    "message": "Saved to config.toml. The device is not connected right now; \
-                                these settings will be applied when the BBS next connects to it \
-                                (or, if the Meshtastic transport isn't running, after the BBS \
-                                is restarted).",
+                    "message": format!(
+                        "Saved to config.toml, but the radio didn't take the settings now ({e}). \
+                         The saved settings are applied when the BBS next connects to the radio \
+                         (or, if the Meshtastic transport isn't running, after the BBS is \
+                         restarted)."
+                    ),
                 }))
                 .into_response()
             } else {
@@ -7590,6 +7613,35 @@ mod tests {
             std::fs::read_to_string(&file).unwrap(),
             original,
             "config.toml must not be touched by a rejected request"
+        );
+    }
+
+    /// wat8.4: newer region codes are saved by name, and an unknown one leaves
+    /// the saved region alone instead of writing "UNSET".
+    #[tokio::test]
+    async fn meshtastic_radio_save_handles_newer_and_unknown_regions() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "[plugins.meshtastic.radio]\nregion = \"US\"\n").unwrap();
+        let path = Some(file.to_string_lossy().into_owned());
+        let read_region = || {
+            let doc: toml::Value =
+                toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+            doc["plugins"]["meshtastic"]["radio"]["region"]
+                .as_str()
+                .map(str::to_owned)
+        };
+        save_meshtastic_radio_to_config(&path, 26, None, 3, true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(read_region().as_deref(), Some("BR_902"));
+        save_meshtastic_radio_to_config(&path, 99, None, 3, true, true, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_region().as_deref(),
+            Some("BR_902"),
+            "unknown code keeps it"
         );
     }
 

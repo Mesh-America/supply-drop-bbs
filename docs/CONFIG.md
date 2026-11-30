@@ -650,10 +650,13 @@ the radio only reboots when something actually changed.
 
 `region` and `modem_preset` are only changed on the device when they are set.
 The other keys are always applied, using the defaults below when left out.
+LoRa settings the BBS doesn't manage (for example the duty-cycle override, the
+ignore list and OK-to-MQTT) are kept as they are on the device, including when
+you save from the web Settings page.
 
 | Key               | Type    | Default     | Required | Description                                                        |
 |-------------------|---------|-------------|----------|--------------------------------------------------------------------|
-| `region`          | string  | (unset)     | no       | Region code, e.g. `"US"`, `"EU_868"`, `"ANZ"`. Leave unset to keep the device's current region. |
+| `region`          | string  | (unset)     | no       | Region code, e.g. `"US"`, `"EU_868"`, `"ANZ"`, `"BR_902"` (the codes in Meshtastic's `RegionCode`). Leave unset to keep the device's current region. `"UNSET"` or an unrecognised code is ignored with a warning, so the radio keeps its region instead of being set to UNSET, which stops it transmitting. |
 | `modem_preset`    | string  | (unset)     | no       | LoRa modem preset, e.g. `"LONG_FAST"`, `"MEDIUM_SLOW"`. Setting it puts the device in preset mode on every connect. Leave it unset to keep the device's current modem settings, including custom LoRa settings (see below). |
 | `hops`            | integer | `3`         | no       | Max hops for packets this node originates                          |
 | `rx_boosted_gain` | bool    | `true`      | no       | SX126x RX boosted gain (improves receive sensitivity)              |
