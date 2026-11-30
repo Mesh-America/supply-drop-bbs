@@ -632,9 +632,14 @@ enum NodeAction {
 
     /// Apply Meshtastic LoRa radio configuration from config.toml to the device.
     ///
-    /// Reads `[plugins.meshtastic.radio]` (region and modem preset) and pushes
-    /// them to the connected Meshtastic radio.  The device stores the settings
-    /// in its own flash so they survive power cycles.
+    /// Reads `[plugins.meshtastic.radio]` and applies it on top of the device's
+    /// current LoRa settings.  An unset `region` or `modem_preset` keeps the
+    /// device's value, so a device on custom modem settings (no preset) stays
+    /// on them unless `modem_preset` is set.  `hops`, `tx_enabled`,
+    /// `rx_boosted_gain` and `ignore_mqtt` are always applied (defaults 3,
+    /// true, true, true).  Nothing is written when the device already matches.
+    /// The device stores the settings in its own flash so they survive power
+    /// cycles.
     ///
     /// The BBS service must **not** be running on the same port when you run this.
     ///
@@ -3302,19 +3307,24 @@ async fn cmd_node_meshtastic(config_path: Option<&std::path::Path>, action: Node
     };
 
     let result = if is_set_radio {
-        bbs_meshtastic::apply_radio_from_config(mt_cfg, port_flag, baud_flag, addr_flag).await
+        bbs_meshtastic::apply_radio_from_config(mt_cfg, port_flag, baud_flag, addr_flag)
+            .await
+            .map(|outcome| match outcome {
+                bbs_meshtastic::RadioApplyOutcome::Written => {
+                    "Meshtastic radio config applied successfully."
+                }
+                bbs_meshtastic::RadioApplyOutcome::AlreadyMatches => {
+                    "Meshtastic radio config already matches the device; nothing was changed."
+                }
+            })
     } else {
-        bbs_meshtastic::apply_owner_from_config(mt_cfg, port_flag, baud_flag, addr_flag).await
+        bbs_meshtastic::apply_owner_from_config(mt_cfg, port_flag, baud_flag, addr_flag)
+            .await
+            .map(|()| "Meshtastic owner info applied successfully.")
     };
 
     match result {
-        Ok(()) => {
-            if is_set_radio {
-                eprintln!("Meshtastic radio config applied successfully.");
-            } else {
-                eprintln!("Meshtastic owner info applied successfully.");
-            }
-        }
+        Ok(msg) => eprintln!("{msg}"),
         Err(e) => {
             eprintln!("error: {e}");
             std::process::exit(1);
