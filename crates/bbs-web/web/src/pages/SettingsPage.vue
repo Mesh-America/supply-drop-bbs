@@ -604,7 +604,8 @@ const MESHTASTIC_REGIONS = [
 
 const MESHTASTIC_PRESETS = [
   { value: 0, label: 'LONG_FAST: long range, fast (default)' },
-  { value: 1, label: 'LONG_SLOW: long range, slow (deprecated in 2.7)' },
+  { value: 1, label: 'LONG_SLOW: long range, slow (deprecated)' },
+  { value: 2, label: 'VERY_LONG_SLOW: very long range, slow (deprecated)' },
   { value: 3, label: 'MEDIUM_SLOW: medium range, slow' },
   { value: 4, label: 'MEDIUM_FAST: medium range, fast' },
   { value: 5, label: 'SHORT_SLOW: short range, slow' },
@@ -616,6 +617,9 @@ const MESHTASTIC_PRESETS = [
   { value: 11, label: 'LITE_SLOW: EU_866 compliant, ~LONG_FAST range' },
   { value: 12, label: 'NARROW_FAST: EU_868 62.5 kHz, ~SHORT_SLOW range' },
   { value: 13, label: 'NARROW_SLOW: EU_868 62.5 kHz, ~LONG_FAST range' },
+  { value: 14, label: 'TINY_FAST: tiny, fast' },
+  { value: 15, label: 'TINY_SLOW: tiny, slow' },
+  { value: 16, label: 'MEDIUM_TURBO: medium range, turbo' },
 ]
 
 // Region frequency ranges (MHz) and preset bandwidths (kHz), used to show the
@@ -653,10 +657,8 @@ const meshtasticRadioSaving = ref(false)
 const meshtasticRadioError = ref<string | null>(null)
 const meshtasticRadioOk = ref<string | null>(null)
 
-// What the form will send. Starts in preset mode so an unloaded form shows a
-// real dropdown entry (Custom is disabled until a custom device is loaded).
-// Saving is disabled until the form has loaded the device's settings, since
-// the write sends every field as-is (#418).
+// The radio's modem mode and preset as last loaded from it. Display only:
+// what a save does to the modem settings is the dropdown choice below.
 const meshtasticUsePreset = ref(true)
 const meshtasticModemPreset = ref(0)
 const meshtasticBandwidth = ref(0)
@@ -671,48 +673,37 @@ const meshtasticChannelNum = ref(0)
 const meshtasticOverrideFrequency = ref(0)
 const meshtasticRxBoostedGain = ref(true)
 const meshtasticIgnoreMqtt = ref(true)
-// True once the form holds the device's real LoRa settings (from the snapshot,
-// "refresh from device", or a post-save confirm).
+// True once the form holds the radio's real LoRa settings (from the snapshot,
+// "refresh from device", or a post-save confirm). Saving waits for it, since
+// the other fields are sent as shown (#418).
 const meshtasticRadioLoaded = ref(false)
-// Whether the device itself was on a preset when last loaded. Set only in
-// applyMeshtasticRadioFields, never by the dropdown.
-const meshtasticDeviceUsePreset = ref(true)
-// "Custom" sends the device's own bandwidth/SF/CR back unchanged, so it is only
-// offered when the form has loaded a device that is already on custom
-// settings. A device on a preset reports them as 0, and writing those in
-// custom mode would knock it off the mesh (#418). The server refuses that too.
-const meshtasticCustomAvailable = computed(
-  () => meshtasticRadioLoaded.value && !meshtasticDeviceUsePreset.value,
-)
 
 // UNSET stops the radio transmitting, so it is offered only as the disabled
-// current value when the radio reports it. A save then keeps the radio's region
-// (the transport never writes region 0).
+// current value when the radio reports it. The server never writes it.
 const meshtasticRegionOptions = computed(() =>
   MESHTASTIC_REGIONS.filter(r => r.value !== 0 || meshtasticRegion.value === 0),
 )
 
-// Value of the "Modem preset" dropdown entry that means "keep the device's
-// custom modem settings" (use_preset = false). Real presets are 0 and up.
-const MESHTASTIC_CUSTOM_PRESET = -1
-
-// The dropdown edits use_preset and modem_preset together: picking a preset
-// turns preset mode on, picking "custom" turns it off. A computed setter only
-// runs when the operator changes the dropdown, never on the programmatic loads
-// in applyMeshtasticRadioFields (see the watch() warning below).
-const meshtasticPresetChoice = computed<number>({
-  get() {
-    return meshtasticUsePreset.value ? meshtasticModemPreset.value : MESHTASTIC_CUSTOM_PRESET
-  },
-  set(v) {
-    if (v === MESHTASTIC_CUSTOM_PRESET) {
-      meshtasticUsePreset.value = false
-    } else {
-      meshtasticUsePreset.value = true
-      meshtasticModemPreset.value = v
-    }
-  },
-})
+// "Modem preset" dropdown value meaning "don't manage the modem settings":
+// the BBS pins no preset and leaves the radio's own modem settings (preset or
+// custom) alone. Real presets are 0 and up.
+const MESHTASTIC_DONT_MANAGE = -1
+// What a save does to the modem settings: MESHTASTIC_DONT_MANAGE, or the
+// preset to put the radio on and keep it on. Set from config.toml's pinned
+// preset by applyMeshtasticPin (page load and "refresh from device") and by
+// the operator; applyMeshtasticRadioFields never changes it (wat8.7).
+const meshtasticPresetChoice = ref<number>(MESHTASTIC_DONT_MANAGE)
+// True once the pinned preset has been read from config.toml (both radio
+// endpoints report it). Saving waits for it: otherwise a failed snapshot load
+// leaves the dropdown on "don't manage" and a save would silently unpin.
+const meshtasticPinKnown = ref(false)
+function applyMeshtasticPin(r: any) {
+  if (r && 'pinned_modem_preset' in r) {
+    meshtasticPresetChoice.value =
+      typeof r.pinned_modem_preset === 'number' ? r.pinned_modem_preset : MESHTASTIC_DONT_MANAGE
+    meshtasticPinKnown.value = true
+  }
+}
 
 // Meshtastic reports a custom bandwidth in whole kHz; 31 and 62 stand for
 // 31.25 and 62.5 kHz.
@@ -728,9 +719,16 @@ function meshtasticCustomBwKhz(bw: number): number | null {
 const meshtasticDerivedFreq = computed<number | null>(() => {
   const r = MESHTASTIC_REGION_FREQ[meshtasticRegion.value]
   if (!r) return null
-  const bw = meshtasticUsePreset.value
-    ? (MESHTASTIC_PRESET_BW_KHZ[meshtasticModemPreset.value] ?? 250)
-    : meshtasticCustomBwKhz(meshtasticBandwidth.value)
+  // With a preset chosen, that preset's bandwidth; otherwise the radio's own.
+  // Unknown bandwidths show no frequency rather than a guess.
+  let bw: number | null
+  if (meshtasticPresetChoice.value !== MESHTASTIC_DONT_MANAGE) {
+    bw = MESHTASTIC_PRESET_BW_KHZ[meshtasticPresetChoice.value] ?? null
+  } else if (meshtasticUsePreset.value) {
+    bw = MESHTASTIC_PRESET_BW_KHZ[meshtasticModemPreset.value] ?? null
+  } else {
+    bw = meshtasticCustomBwKhz(meshtasticBandwidth.value)
+  }
   if (bw === null) return null
   const slot = meshtasticChannelNum.value > 0 ? meshtasticChannelNum.value - 1 : 0
   const freq = r.start + bw / 2000 + slot * (bw / 1000)
@@ -779,7 +777,6 @@ function applyMeshtasticRadioFields(r: any) {
   meshtasticOverrideFrequency.value = r.override_frequency ?? 0
   meshtasticRxBoostedGain.value     = r.sx126x_rx_boosted_gain ?? true
   meshtasticIgnoreMqtt.value        = r.ignore_mqtt ?? true
-  meshtasticDeviceUsePreset.value   = r.use_preset ?? false
   meshtasticRadioLoaded.value       = true
 }
 
@@ -790,6 +787,7 @@ async function loadMeshtasticRadio(opts: { silent?: boolean } = {}) {
   try {
     const r = await api.get<any>('/api/v1/meshtastic-radio-config')
     applyMeshtasticRadioFields(r)
+    applyMeshtasticPin(r)
     if (!opts.silent) meshtasticRadioOk.value = 'Loaded from device.'
   } catch (e: any) {
     // On the silent mount-time load, stay quiet when the transport isn't
@@ -805,22 +803,17 @@ async function loadMeshtasticRadio(opts: { silent?: boolean } = {}) {
 async function saveMeshtasticRadio() {
   meshtasticRadioError.value = null
   meshtasticRadioOk.value = null
-  if (!meshtasticUsePreset.value && !meshtasticCustomAvailable.value) {
-    meshtasticRadioError.value =
-      'Custom keeps the device\'s own modem settings, so the device must be on custom ' +
-      'settings and loaded first. Use "refresh from device", or choose a modem preset.'
-    return
-  }
+  // The server merges this onto the radio's current LoRa config, so the modem
+  // fields are sent only when a preset is chosen. "Don't manage" sends none and
+  // the radio keeps its own modem settings, preset or custom (wat8.2, wat8.7).
+  const manage = meshtasticPresetChoice.value !== MESHTASTIC_DONT_MANAGE
+  const modem = manage
+    ? { manage_preset: true, use_preset: true, modem_preset: meshtasticPresetChoice.value }
+    : { manage_preset: false }
   meshtasticRadioSaving.value = true
   try {
     const res = await api.patch<any>('/api/v1/meshtastic-radio-config', {
-      // Preset mode is whatever the dropdown says. With "custom", the device's
-      // own bandwidth/SF/CR (as loaded) are sent back unchanged (#418).
-      use_preset:         meshtasticUsePreset.value,
-      modem_preset:       meshtasticModemPreset.value,
-      bandwidth:          meshtasticBandwidth.value,
-      spread_factor:      meshtasticSpreadFactor.value,
-      coding_rate:        meshtasticCodingRate.value,
+      ...modem,
       frequency_offset:   meshtasticFrequencyOffset.value,
       region:             meshtasticRegion.value,
       hop_limit:          meshtasticHopLimit.value,
@@ -845,8 +838,8 @@ async function saveMeshtasticRadio() {
     // undo them (#418), so say so instead of reporting plain success.
     if (res?.saved === false) {
       meshtasticRadioError.value =
-        'These settings were NOT saved to config.toml (check the server log and the ' +
-        'file\'s permissions). They will be undone when the BBS restarts.'
+        'These settings were not saved to config.toml (no config file is set), so they ' +
+        'will be lost when the BBS restarts.'
     }
   } catch (e: any) {
     meshtasticRadioError.value = e?.message ?? 'failed to save meshtastic radio config'
@@ -946,6 +939,9 @@ async function loadMeshtasticSnapshot() {
   try {
     const s = await api.get<any>('/api/v1/meshtastic-device')
     if (s?.lora) applyMeshtasticRadioFields(s.lora)
+    // What config.toml pins decides the dropdown, not what the radio is on:
+    // a radio can be on a preset the BBS doesn't manage.
+    applyMeshtasticPin(s)
     if (s?.owner) {
       meshtasticOwner.value = s.owner
       meshtasticLongName.value = s.owner.long_name
@@ -1532,30 +1528,30 @@ chmod g+w {{ configFile }}</pre>
           <div class="field">
             <label>Modem preset</label>
             <select v-model.number="meshtasticPresetChoice" :disabled="meshtasticRadioLoading">
-              <option :value="MESHTASTIC_CUSTOM_PRESET" :disabled="!meshtasticCustomAvailable">
-                Custom (keep the device's settings)
+              <option :value="MESHTASTIC_DONT_MANAGE">
+                Don't manage (keep the radio's modem settings)
               </option>
-              <option
-                v-if="meshtasticUsePreset && !MESHTASTIC_PRESETS.some(p => p.value === meshtasticModemPreset)"
-                :value="meshtasticModemPreset"
-              >Unknown preset ({{ meshtasticModemPreset }})</option>
               <option v-for="p in MESHTASTIC_PRESETS" :key="p.value" :value="p.value">
                 {{ p.label }}
               </option>
             </select>
-            <p v-if="meshtasticUsePreset" class="hint">
-              Bandwidth, spreading factor, and coding rate are set by the preset.
-            </p>
-            <p v-else-if="meshtasticCustomAvailable" class="hint">
-              The device uses custom modem settings
-              (bandwidth {{ meshtasticCustomBwKhz(meshtasticBandwidth) ?? '?' }} kHz,
-              spreading factor {{ meshtasticSpreadFactor }}, coding rate 4/{{ meshtasticCodingRate }}).
-              Saving keeps them, and the BBS stops applying a preset on connect.
-              Pick a preset to replace them.
+            <p v-if="meshtasticPresetChoice !== MESHTASTIC_DONT_MANAGE" class="hint">
+              The BBS puts the radio on this preset and keeps it there each time it
+              connects. Bandwidth, spreading factor, and coding rate are set by the preset.
             </p>
             <p v-else class="hint">
-              Custom is available when the device is already on custom modem settings.
-              Use "refresh from device" to load them.
+              The BBS leaves the radio's modem settings alone.
+              <template v-if="!meshtasticRadioLoaded">Use "refresh from device" to see them.</template>
+              <template v-else-if="meshtasticUsePreset">
+                The radio is on preset
+                {{ MESHTASTIC_PRESETS.find(p => p.value === meshtasticModemPreset)?.label.split(':')[0]
+                   ?? `#${meshtasticModemPreset}` }}.
+              </template>
+              <template v-else>
+                The radio uses custom modem settings
+                (bandwidth {{ meshtasticCustomBwKhz(meshtasticBandwidth) ?? '?' }} kHz,
+                spreading factor {{ meshtasticSpreadFactor }}, coding rate 4/{{ meshtasticCodingRate }}).
+              </template>
             </p>
           </div>
         </div>
@@ -1581,13 +1577,13 @@ chmod g+w {{ configFile }}</pre>
                 Overriding the region default.
               </template>
               <template v-else-if="meshtasticDerivedFreq !== null">
-                Derived from region + {{ meshtasticUsePreset ? 'preset' : 'bandwidth' }}. Edit to override.
+                Derived from region + modem settings. Edit to override.
               </template>
               <template v-else-if="meshtasticRegion === 0">
                 Select a region to see the operating frequency.
               </template>
               <template v-else>
-                The operating frequency isn't shown for this region.
+                The operating frequency isn't shown for this region or modem setting.
               </template>
             </p>
           </div>
@@ -1612,7 +1608,7 @@ chmod g+w {{ configFile }}</pre>
         <div class="actions">
           <button
             type="button"
-            :disabled="meshtasticRadioLoading || meshtasticRadioSaving || !meshtasticRadioLoaded"
+            :disabled="meshtasticRadioLoading || meshtasticRadioSaving || !meshtasticRadioLoaded || !meshtasticPinKnown || !writable"
             @click="saveMeshtasticRadio"
           >
             {{ meshtasticRadioSaving ? 'saving…' : 'save to device' }}
@@ -1620,10 +1616,13 @@ chmod g+w {{ configFile }}</pre>
           <button type="button" class="secondary" :disabled="meshtasticRefreshing" @click="refreshMeshtasticDevice">
             {{ meshtasticRefreshing ? 'refreshing…' : 'refresh from device' }}
           </button>
-          <span v-if="meshtasticRadioLoaded" class="hint">Values shown are from the last device sync. Refresh to re-read live.</span>
+          <span v-if="!writable" class="hint">
+            config file is not available or not writable, so radio settings can't be saved
+          </span>
+          <span v-else-if="meshtasticRadioLoaded && meshtasticPinKnown" class="hint">Values shown are from the last device sync. Refresh to re-read live.</span>
           <span v-else class="hint">
-            Use "refresh from device" to load the radio's current settings before saving.
-            Saving an unloaded form would overwrite the radio with placeholder values.
+            Use "refresh from device" to load the radio's current settings and the
+            BBS's saved preset before saving.
           </span>
         </div>
       </section>

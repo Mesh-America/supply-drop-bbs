@@ -657,7 +657,7 @@ you save from the web Settings page.
 | Key               | Type    | Default     | Required | Description                                                        |
 |-------------------|---------|-------------|----------|--------------------------------------------------------------------|
 | `region`          | string  | (unset)     | no       | Region code, e.g. `"US"`, `"EU_868"`, `"ANZ"`, `"BR_902"` (the codes in Meshtastic's `RegionCode`). Leave unset to keep the device's current region. `"UNSET"` or an unrecognised code is ignored with a warning, so the radio keeps its region instead of being set to UNSET, which stops it transmitting. |
-| `modem_preset`    | string  | (unset)     | no       | LoRa modem preset, e.g. `"LONG_FAST"`, `"MEDIUM_SLOW"`. Setting it puts the device in preset mode on every connect. Leave it unset to keep the device's current modem settings, including custom LoRa settings (see below). |
+| `modem_preset`    | string  | (unset)     | no       | LoRa modem preset, e.g. `"LONG_FAST"`, `"MEDIUM_SLOW"`, `"MEDIUM_TURBO"` (the names in Meshtastic's `ModemPreset`). Setting it puts the device in preset mode on every connect. Leave it unset to keep the device's current modem settings, including custom LoRa settings (see below). An unrecognised name is ignored with a warning; it is never turned into `LONG_FAST`. |
 | `hops`            | integer | `3`         | no       | Max hops for packets this node originates                          |
 | `rx_boosted_gain` | bool    | `true`      | no       | SX126x RX boosted gain (improves receive sensitivity)              |
 | `ignore_mqtt`     | bool    | `true`      | no       | Ignore packets that arrived over MQTT                              |
@@ -674,10 +674,16 @@ settings and `modem_preset` is set, the BBS logs a warning saying so. To keep
 custom settings:
 
 - in `supply-drop-bbs setup`, choose **Keep the device's current modem settings**;
-- in the web **Settings** page, with the device connected and already on custom
-  settings, choose **Custom (keep the device's settings)** in the *Modem preset*
-  list and save;
+- in the web **Settings** page, choose **Don't manage (keep the radio's modem
+  settings)** in the *Modem preset* list and save. This works whether the radio
+  is on custom settings or on a preset right now, and takes effect in the
+  running BBS straight away;
 - or delete the `modem_preset` line from `config.toml` by hand and restart the BBS.
+
+The web **Settings** page saves only when `config.toml` is writable. It saves
+the file first and sends nothing to the radio if that fails. The file and the
+running BBS are kept in step; if the radio can't take the change right away,
+it catches up with the saved settings the next time the BBS connects to it.
 
 v1.5.0 and earlier forced preset mode even when `modem_preset` was unset, and the
 web Settings page always saved a `modem_preset`, so an upgraded install may still

@@ -896,65 +896,20 @@ pub fn run_wizard(config_out: Option<&Path>) {
 
     // ── Meshtastic radio parameters ───────────────────────────────────────────
 
-    /// (code, display label)
-    const MESHTASTIC_REGIONS: &[(&str, &str)] = &[
-        ("US", "United States"),
-        ("EU_433", "Europe 433 MHz"),
-        ("EU_868", "Europe 868 MHz"),
-        ("ANZ", "Australia / New Zealand"),
-        ("JP", "Japan"),
-        ("CN", "China"),
-        ("KR", "South Korea"),
-        ("TW", "Taiwan"),
-        ("RU", "Russia"),
-        ("IN", "India"),
-        ("NZ_865", "New Zealand 865 MHz"),
-        ("TH", "Thailand"),
-        ("LORA_24", "2.4 GHz LoRa"),
-        ("UA_433", "Ukraine 433 MHz"),
-        ("UA_868", "Ukraine 868 MHz (deprecated in firmware 2.8)"),
-        ("MY_433", "Malaysia 433 MHz"),
-        ("MY_919", "Malaysia 919 MHz"),
-        ("SG_923", "Singapore 923 MHz"),
-        ("PH_433", "Philippines 433MHz"),
-        ("PH_868", "Philippines 868MHz"),
-        ("PH_915", "Philippines 915MHz"),
-        ("ANZ_433", "Australia / New Zealand 433MHz"),
-        ("KZ_433", "Kazakhstan 433MHz"),
-        ("KZ_863", "Kazakhstan 863MHz"),
-        ("NP_865", "Nepal 865MHz"),
-        ("BR_902", "Brazil 902MHz"),
-        ("ITU1_2M", "ITU Region 1 / Amateur 2m"),
-        ("ITU2_2M", "ITU Region 2 / Amateur 2m"),
-        ("EU_866", "European Union 866MHz"),
-        ("EU_874", "European Union 874MHz"),
-        ("EU_917", "European Union 917MHz"),
-        ("EU_N_868", "European Union 868MHz (Narrow)"),
-        ("ITU3_2M", "ITU Region 3 / Amateur 2m"),
-        ("ITU1_70CM", "ITU Region 1 / Amateur 70cm"),
-        ("ITU2_70CM", "ITU Region 2 / Amateur 70cm"),
-        ("ITU3_70CM", "ITU Region 3 / Amateur 70cm"),
-        ("ITU2_125CM", "ITU Region 2 / Amateur 1.25m"),
-    ];
-
-    /// (code, display label)
-    const MESHTASTIC_PRESETS: &[(&str, &str)] = &[
-        (
-            "LONG_FAST",
-            "Long range, fast      (default — good starting point)",
-        ),
-        ("LONG_MODERATE", "Long range, moderate"),
-        ("MEDIUM_SLOW", "Medium range, slow"),
-        ("MEDIUM_FAST", "Medium range, fast"),
-        ("SHORT_SLOW", "Short range, slow"),
-        ("SHORT_FAST", "Short range, fast"),
-        ("LONG_SLOW", "Long range, slow      (very slow data rate)"),
-        (
-            "MAX_RANGE",
-            "Maximum range         (extremely slow data rate)",
-        ),
-        ("SHORT_TURBO", "Short range, turbo    (high data rate)"),
-    ];
+    // Regions and presets come from the shared table in
+    // `bbs_plugin_api::meshtastic`, so setup offers exactly what the transport
+    // and the web admin accept (supply-drop-bbs-wat8.5).
+    use bbs_plugin_api::meshtastic::{MeshtasticCode, MODEM_PRESETS, REGIONS};
+    fn code_label(c: &MeshtasticCode) -> String {
+        let note = if c.deprecated {
+            "  (deprecated)"
+        } else if c.name == "LONG_FAST" {
+            "  (Meshtastic default)"
+        } else {
+            ""
+        };
+        format!("{:<14} {}{note}", c.name, c.label)
+    }
 
     let (meshtastic_radio_region, meshtastic_radio_preset): (Option<String>, Option<String>) =
         if use_meshtastic {
@@ -968,23 +923,31 @@ pub fn run_wizard(config_out: Option<&Path>) {
 
             let configure = Confirm::with_theme(&theme)
                 .with_prompt("Configure Meshtastic radio parameters now?")
-                .default(ex.meshtastic_radio_region.is_some())
+                .default(
+                    ex.meshtastic_radio_region.is_some() || ex.meshtastic_radio_preset.is_some(),
+                )
                 .interact()
                 .unwrap_or_else(|_| cancelled());
 
             if configure {
-                let region_labels: Vec<String> = MESHTASTIC_REGIONS
-                    .iter()
-                    .map(|(code, name)| format!("{code:<10} {name}"))
-                    .collect();
+                // Entry 0 writes no `region`, so the BBS leaves the radio's
+                // region alone. Regions follow at index 1 and up.
+                let mut region_labels: Vec<String> =
+                    vec!["Keep the radio's current region".to_owned()];
+                region_labels.extend(REGIONS.iter().map(code_label));
+                // Default to the saved region, else Keep. Never preselect a
+                // region the operator didn't choose: pressing Enter must not
+                // move a radio onto another country's frequencies.
                 let default_region = ex
                     .meshtastic_radio_region
                     .as_deref()
-                    .and_then(|r| MESHTASTIC_REGIONS.iter().position(|(c, _)| *c == r))
-                    .unwrap_or(0); // US
+                    .and_then(|r| REGIONS.iter().position(|c| c.name == r))
+                    .map_or(0, |i| i + 1);
                 let region_choice =
                     prompt_select(&theme, "Select your region", &region_labels, default_region);
-                let region = MESHTASTIC_REGIONS[region_choice].0.to_owned();
+                let region = region_choice
+                    .checked_sub(1)
+                    .map(|i| REGIONS[i].name.to_owned());
 
                 println!();
                 // Entry 0 writes no `modem_preset`, so the BBS leaves the
@@ -993,13 +956,13 @@ pub fn run_wizard(config_out: Option<&Path>) {
                 // (#418). Presets follow at index 1 and up.
                 let mut preset_labels: Vec<String> =
                     vec!["Keep the device's current modem settings (custom or preset)".to_owned()];
-                preset_labels.extend(MESHTASTIC_PRESETS.iter().map(|(_, d)| d.to_string()));
+                preset_labels.extend(MODEM_PRESETS.iter().map(code_label));
                 let default_preset = match ex.meshtastic_radio_preset.as_deref() {
-                    // A preset this list doesn't show (the web can save more)
-                    // falls back to Keep, never to LONG_FAST.
-                    Some(p) => MESHTASTIC_PRESETS
+                    // A preset this list doesn't know falls back to Keep,
+                    // never to LONG_FAST.
+                    Some(p) => MODEM_PRESETS
                         .iter()
-                        .position(|(c, _)| *c == p)
+                        .position(|c| c.name == p)
                         .map_or(0, |i| i + 1),
                     // No preset configured: keep the device's settings. A
                     // stock device is already on LONG_FAST, and a device on
@@ -1014,9 +977,9 @@ pub fn run_wizard(config_out: Option<&Path>) {
                 );
                 let preset = preset_choice
                     .checked_sub(1)
-                    .map(|i| MESHTASTIC_PRESETS[i].0.to_owned());
+                    .map(|i| MODEM_PRESETS[i].name.to_owned());
 
-                (Some(region), preset)
+                (region, preset)
             } else {
                 (
                     ex.meshtastic_radio_region.clone(),
