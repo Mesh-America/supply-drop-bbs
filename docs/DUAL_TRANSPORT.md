@@ -51,7 +51,13 @@ Things to set on the device before connecting:
 - **Channel** — the channel your mesh uses
 - **Role** — `CLIENT` or `ROUTER_CLIENT` is fine; `ROUTER` works too
 
-The BBS does not push any configuration to the Meshtastic radio. It only sends and receives text packets. Everything about how the radio behaves on the mesh is controlled by the firmware.
+The BBS does change some settings on the Meshtastic radio each time it connects:
+
+- When `config.toml` has a `[plugins.meshtastic.radio]` section, it applies that section. `region` and `modem_preset` are only changed when they are set. `hops`, `tx_enabled`, `rx_boosted_gain` and `ignore_mqtt` are always applied, with defaults of 3, true, true and true when left out.
+- If your radio uses custom LoRa settings instead of a modem preset, leave `modem_preset` unset so the BBS doesn't replace them.
+- Independently of that section, it sets the node name from `long_name`/`short_name` when they are set, syncs the radio's clock, sets or clears its fixed position from `[location]`, and sets an hourly NodeInfo broadcast.
+
+See [`[plugins.meshtastic.radio]`](CONFIG.md#radio-settings--pluginsmeshtasticradio) for details.
 
 ---
 
