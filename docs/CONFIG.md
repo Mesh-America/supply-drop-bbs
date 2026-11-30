@@ -641,19 +641,52 @@ a TCP stream. Default port for `meshtasticd` is `4403`.
 
 ### Radio settings — `[plugins.meshtastic.radio]`
 
-These are pushed to the connected device automatically when the BBS connects,
-so changes made here (or in the web **Settings** page) take effect on the next
-connect. Writes are **skipped when the value already matches the device**, so the
-radio only reboots when something actually changed.
+These are pushed to the connected device automatically each time the BBS
+connects. The BBS reads this section when it starts, so a change made by editing
+`config.toml` takes effect after the BBS is restarted. A change saved from the web
+**Settings** page is written to the radio straight away and also used by the
+running BBS. Writes are **skipped when the value already matches the device**, so
+the radio only reboots when something actually changed.
+
+`region` and `modem_preset` are only changed on the device when they are set.
+The other keys are always applied, using the defaults below when left out.
 
 | Key               | Type    | Default     | Required | Description                                                        |
 |-------------------|---------|-------------|----------|--------------------------------------------------------------------|
 | `region`          | string  | (unset)     | no       | Region code, e.g. `"US"`, `"EU_868"`, `"ANZ"`. Leave unset to keep the device's current region. |
-| `modem_preset`    | string  | `"LONG_FAST"` | no     | LoRa modem preset, e.g. `"LONG_FAST"`, `"MEDIUM_SLOW"`             |
+| `modem_preset`    | string  | (unset)     | no       | LoRa modem preset, e.g. `"LONG_FAST"`, `"MEDIUM_SLOW"`. Setting it puts the device in preset mode on every connect. Leave it unset to keep the device's current modem settings, including custom LoRa settings (see below). |
 | `hops`            | integer | `3`         | no       | Max hops for packets this node originates                          |
 | `rx_boosted_gain` | bool    | `true`      | no       | SX126x RX boosted gain (improves receive sensitivity)              |
 | `ignore_mqtt`     | bool    | `true`      | no       | Ignore packets that arrived over MQTT                              |
 | `tx_enabled`      | bool    | `true`      | no       | Whether the radio transmitter is enabled                           |
+
+**Custom LoRa settings.** If your device uses custom modem settings instead of a
+preset (its own bandwidth, spreading factor, coding rate or frequency, for
+example to match a local mesh), leave `modem_preset` out of this section. The
+BBS then leaves those settings alone and only applies the other keys. If
+`modem_preset` is set, the device is switched to that preset on every connect.
+That replaces its bandwidth, spreading factor and coding rate; a custom
+frequency override and channel number are kept. When the device is on custom
+settings and `modem_preset` is set, the BBS logs a warning saying so. To keep
+custom settings:
+
+- in `supply-drop-bbs setup`, choose **Keep the device's current modem settings**;
+- in the web **Settings** page, with the device connected and already on custom
+  settings, choose **Custom (keep the device's settings)** in the *Modem preset*
+  list and save;
+- or delete the `modem_preset` line from `config.toml` by hand and restart the BBS.
+
+v1.5.0 and earlier forced preset mode even when `modem_preset` was unset, and the
+web Settings page always saved a `modem_preset`, so an upgraded install may still
+have one. If your device lost its custom settings:
+
+1. Delete the `modem_preset` line from `[plugins.meshtastic.radio]`.
+2. Restart the BBS, so it stops applying the preset.
+3. Restore the custom settings on the device with the Meshtastic app or CLI.
+
+Restarting before step 3 matters: the device reboots when its LoRa settings
+change, and a BBS still running with the old config re-applies the preset when
+it reconnects.
 
 On connect the BBS also:
 
@@ -678,7 +711,7 @@ short_name      = "SDB"
 
 [plugins.meshtastic.radio]
 region          = "US"
-modem_preset    = "LONG_FAST"
+modem_preset    = "LONG_FAST"   # leave out to keep the device's own (custom) modem settings
 hops            = 3
 rx_boosted_gain = true
 ignore_mqtt     = true

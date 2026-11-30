@@ -968,24 +968,36 @@ pub fn run_wizard(config_out: Option<&Path>) {
                 let region = MESHTASTIC_REGIONS[region_choice].0.to_owned();
 
                 println!();
-                let preset_labels: Vec<String> = MESHTASTIC_PRESETS
-                    .iter()
-                    .map(|(_, d)| d.to_string())
-                    .collect();
-                let default_preset = ex
-                    .meshtastic_radio_preset
-                    .as_deref()
-                    .and_then(|p| MESHTASTIC_PRESETS.iter().position(|(c, _)| *c == p))
-                    .unwrap_or(0); // LONG_FAST
+                // Entry 0 writes no `modem_preset`, so the BBS leaves the
+                // device's modem settings alone — needed for radios on custom
+                // LoRa settings (no preset), which a preset would overwrite
+                // (#418). Presets follow at index 1 and up.
+                let mut preset_labels: Vec<String> =
+                    vec!["Keep the device's current modem settings (custom or preset)".to_owned()];
+                preset_labels.extend(MESHTASTIC_PRESETS.iter().map(|(_, d)| d.to_string()));
+                let default_preset = match ex.meshtastic_radio_preset.as_deref() {
+                    // A preset this list doesn't show (the web can save more)
+                    // falls back to Keep, never to LONG_FAST.
+                    Some(p) => MESHTASTIC_PRESETS
+                        .iter()
+                        .position(|(c, _)| *c == p)
+                        .map_or(0, |i| i + 1),
+                    // No preset configured: keep the device's settings. A
+                    // stock device is already on LONG_FAST, and a device on
+                    // custom settings must not be switched by pressing Enter.
+                    None => 0,
+                };
                 let preset_choice = prompt_select(
                     &theme,
                     "Select modem preset",
                     &preset_labels,
                     default_preset,
                 );
-                let preset = MESHTASTIC_PRESETS[preset_choice].0.to_owned();
+                let preset = preset_choice
+                    .checked_sub(1)
+                    .map(|i| MESHTASTIC_PRESETS[i].0.to_owned());
 
-                (Some(region), Some(preset))
+                (Some(region), preset)
             } else {
                 (
                     ex.meshtastic_radio_region.clone(),
