@@ -70,3 +70,6 @@ docs-site/.vitepress/cache/
 .beads.gate.lock
 .beads/dolt-backup.json
 .beads/dolt-backup-state.json
+
+# Hostile code-audit working files and reports (.claude/skills/code-audit).
+.audit/
