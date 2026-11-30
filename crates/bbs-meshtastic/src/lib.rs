@@ -1195,6 +1195,11 @@ async fn event_loop(
                 None => break,
             },
             Some(req) = admin_rx.recv() => {
+                // Not a radio operation: update the running auto-apply copy
+                // even while the radio is disconnected or still syncing.
+                let Some(req) = take_auto_apply_request(&mut auto_apply, req) else {
+                    continue;
+                };
                 let my_node_num = state.lock().expect("state mutex poisoned").my_node_num;
                 let Some(my_node_num) = my_node_num else {
                     // Node number not yet received — reject all admin requests.
@@ -1210,15 +1215,8 @@ async fn event_loop(
                             MeshtasticAdminRequest::GetSnapshot { reply } => { let _ = reply.send(Ok(Default::default())); }
                             MeshtasticAdminRequest::Reboot { reply, .. } => { let _ = reply.send(Err(e)); }
                             MeshtasticAdminRequest::RemoveFavoriteNode { reply, .. } => { let _ = reply.send(Err(e)); }
-                        }
-                    }
-                    // The web save has already written config.toml, so keep the
-                    // reconnect auto-apply in step even though the radio can't
-                    // take the write yet (#418).
-                    if let MeshtasticAdminRequest::SetLoRaConfig { config, .. } = &req {
-                        let lora = lora_onto(proto::LoRaConfig::default(), config);
-                        if invalid_custom_lora(&lora).is_none() {
-                            mirror_lora_write(&mut auto_apply.radio, &lora);
+                            // Consumed by take_auto_apply_request before this point.
+                            MeshtasticAdminRequest::SetAutoApplyRadio { reply, .. } => { let _ = reply.send(Err("internal: auto-apply update not handled".into())); }
                         }
                     }
                     reject_no_num(req);
@@ -1258,15 +1256,9 @@ async fn event_loop(
                         }
                     }
                     MeshtasticAdminRequest::SetLoRaConfig { config, reply } => {
-                        // The web handler has already saved config.toml (it only
-                        // refuses invalid custom settings before saving), so keep
-                        // the reconnect auto-apply in step with it even if the
-                        // radio can't take the write now. Otherwise the next
-                        // apply would use stale settings (#418).
-                        let saved = lora_onto(proto::LoRaConfig::default(), &config);
-                        if invalid_custom_lora(&saved).is_none() {
-                            mirror_lora_write(&mut auto_apply.radio, &saved);
-                        }
+                        // The web admin keeps the running auto-apply copy in step
+                        // with config.toml through SetAutoApplyRadio, sent before
+                        // this write (#418, supply-drop-bbs-wat8.7).
                         let cached = state.lock().expect("state mutex poisoned").device_lora.clone();
                         let lora = match lora_for_web_write(cached, &config) {
                             Ok(lora) => lora,
@@ -1330,6 +1322,12 @@ async fn event_loop(
                         request_session_key(&cmd_tx, my_node_num, &mut session_requested, &mut session_requested_at, &deferred_writes);
                         let _ = reply.send(Ok(()));
                     }
+                    // Normally consumed by take_auto_apply_request; apply it
+                    // here too so the request can never succeed without effect.
+                    MeshtasticAdminRequest::SetAutoApplyRadio { radio, reply } => {
+                        apply_auto_apply_update(&mut auto_apply.radio, &radio);
+                        let _ = reply.send(Ok(()));
+                    }
                 }
             },
             _ = shutdown_rx.changed() => {
@@ -1357,9 +1355,12 @@ fn merge_radio_config(
     radio: &MeshtasticRadioConfig,
 ) -> proto::LoRaConfig {
     let mut desired = current.clone();
-    if let Some(p) = radio.modem_preset.as_deref() {
+    // An unrecognised preset name leaves the modem settings alone, like an
+    // unrecognised region: it used to become LONG_FAST and be forced onto the
+    // radio (supply-drop-bbs-wat8.5).
+    if let Some(code) = radio.modem_preset.as_deref().and_then(preset_code) {
         desired.use_preset = true;
-        desired.modem_preset = preset_str_to_int(p);
+        desired.modem_preset = code;
     }
     // An UNSET or unrecognised region leaves the device's region alone: writing
     // region 0 would stop the radio transmitting (see `config_warnings`).
@@ -1373,34 +1374,28 @@ fn merge_radio_config(
     desired
 }
 
-/// Update the running transport's copy of `[plugins.meshtastic.radio]` after
-/// a LoRa write from the web Settings page, following the same rules the web
-/// handler uses when it saves the file (`save_meshtastic_radio_to_config`).
+/// Replace the running transport's copy of `[plugins.meshtastic.radio]` with
+/// the section the web admin just saved to `config.toml`.
 ///
-/// The transport reads the radio section once at startup and re-applies it on
-/// every reconnect. A LoRa write reboots the radio, which usually drops the
-/// link, so without this the startup copy would be re-applied right after the
-/// save and undo it — for example forcing back a preset the operator just
-/// replaced with custom settings (GitHub issue #418).
-///
-/// - `modem_preset` is kept only when the write is in preset mode with a known
-///   preset; otherwise it is cleared, so custom settings are left alone.
-/// - `region` is updated only for a known, non-UNSET region code.
-/// - hops, TX enabled, RX boosted gain and ignore-MQTT are copied.
-fn mirror_lora_write(radio: &mut Option<MeshtasticRadioConfig>, lora: &proto::LoRaConfig) {
-    let radio = radio.get_or_insert_with(MeshtasticRadioConfig::default);
-    radio.modem_preset = if lora.use_preset {
-        preset_int_to_str(lora.modem_preset).map(str::to_owned)
-    } else {
-        None
-    };
-    if let Some(region) = region_int_to_str(lora.region) {
-        radio.region = Some(region.to_owned());
-    }
-    radio.hops = lora.hop_limit;
-    radio.tx_enabled = lora.tx_enabled;
-    radio.rx_boosted_gain = lora.sx126x_rx_boosted_gain;
-    radio.ignore_mqtt = lora.ignore_mqtt;
+/// The transport reads the radio section once at startup and applies it on
+/// every connect. The web admin sends this after a save (before the LoRa
+/// write), so the reconnect that follows the write's reboot applies exactly
+/// what was saved instead of the startup copy (GitHub issue #418). It replaces
+/// the earlier approach of guessing the saved section from the LoRa write,
+/// which couldn't tell "stop pinning a preset" from "pin the preset the radio
+/// is on" (supply-drop-bbs-wat8.7).
+fn apply_auto_apply_update(
+    radio: &mut Option<MeshtasticRadioConfig>,
+    update: &bbs_plugin_api::MeshtasticAutoApplyRadio,
+) {
+    *radio = Some(MeshtasticRadioConfig {
+        region: update.region.clone(),
+        modem_preset: update.modem_preset.clone(),
+        rx_boosted_gain: update.rx_boosted_gain,
+        hops: update.hops,
+        ignore_mqtt: update.ignore_mqtt,
+        tx_enabled: update.tx_enabled,
+    });
 }
 
 /// Build the LoRa config a web Settings save writes to the radio.
@@ -1479,24 +1474,66 @@ fn lora_onto(
     }
 }
 
+/// Handle a `SetAutoApplyRadio` admin request: replace the running copy of
+/// the radio section and reply. It isn't a radio operation, so it works
+/// while the radio is disconnected or still syncing. Returns any other
+/// request unchanged for the caller to handle.
+fn take_auto_apply_request(
+    auto_apply: &mut AutoApplyConfig,
+    req: MeshtasticAdminRequest,
+) -> Option<MeshtasticAdminRequest> {
+    match req {
+        MeshtasticAdminRequest::SetAutoApplyRadio { radio, reply } => {
+            apply_auto_apply_update(&mut auto_apply.radio, &radio);
+            info!(
+                region = ?radio.region,
+                modem_preset = ?radio.modem_preset,
+                "meshtastic: radio settings updated from the web admin"
+            );
+            let _ = reply.send(Ok(()));
+            None
+        }
+        other => Some(other),
+    }
+}
+
 /// Warnings about `[plugins.meshtastic.radio]` against the device's current
 /// LoRa config, logged on connect and printed by `node set-meshtastic-radio`.
 ///
 /// - The radio is on custom LoRa settings but `modem_preset` is set, so it is
 ///   being switched to that preset. Most installs upgraded past #418 hit this:
 ///   earlier versions saved a `modem_preset` whenever the web page saved.
-/// - `region` is "UNSET" or a name this build doesn't know, so it is ignored
-///   and the device keeps its region (supply-drop-bbs-wat8.4).
+/// - `region` or `modem_preset` is "UNSET" or a name this build doesn't know,
+///   so it is ignored and the device keeps its setting
+///   (supply-drop-bbs-wat8.4, wat8.5).
+/// - `region` or `modem_preset` is deprecated upstream.
 fn config_warnings(current: &proto::LoRaConfig, radio: &MeshtasticRadioConfig) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(preset) = radio.modem_preset.as_deref() {
-        if !current.use_preset {
-            warnings.push(format!(
-                "the radio uses custom LoRa settings, but [plugins.meshtastic.radio] sets \
-                 modem_preset = \"{preset}\", so the radio is being switched to that preset. \
-                 To keep the custom settings, remove modem_preset from config.toml, then \
-                 restart the BBS (or re-run node set-meshtastic-radio)."
-            ));
+        match bbs_plugin_api::meshtastic::preset_by_name(preset) {
+            None => warnings.push(format!(
+                "[plugins.meshtastic.radio] sets modem_preset = \"{preset}\", which is not a \
+                 Meshtastic preset this version knows, so it is ignored and the radio keeps \
+                 its current modem settings. Use one of Meshtastic's preset names, in upper \
+                 case (for example \"LONG_FAST\" or \"MEDIUM_SLOW\"), or remove the line."
+            )),
+            Some(code) => {
+                if !current.use_preset {
+                    warnings.push(format!(
+                        "the radio uses custom LoRa settings, but [plugins.meshtastic.radio] \
+                         sets modem_preset = \"{preset}\", so the radio is being switched to \
+                         that preset. To keep the custom settings, remove modem_preset from \
+                         config.toml, then restart the BBS (or re-run node \
+                         set-meshtastic-radio)."
+                    ));
+                }
+                if code.deprecated {
+                    warnings.push(format!(
+                        "[plugins.meshtastic.radio] sets modem_preset = \"{preset}\", which \
+                         Meshtastic has deprecated. Check your radio still accepts it."
+                    ));
+                }
+            }
         }
     }
     if let Some(region) = radio.region.as_deref() {
@@ -1507,12 +1544,11 @@ fn config_warnings(current: &proto::LoRaConfig, radio: &MeshtasticRadioConfig) -
                  current region. Set your region code, or remove the line."
                     .to_owned(),
             );
-        } else if region == "UA_868" {
-            warnings.push(
-                "[plugins.meshtastic.radio] sets region = \"UA_868\", which Meshtastic \
-                 deprecated in firmware 2.8.0. Check your radio still accepts it."
-                    .to_owned(),
-            );
+        } else if bbs_plugin_api::meshtastic::region_by_name(region).is_some_and(|c| c.deprecated) {
+            warnings.push(format!(
+                "[plugins.meshtastic.radio] sets region = \"{region}\", which Meshtastic has \
+                 deprecated. Check your radio still accepts it."
+            ));
         } else if region_code(region).is_none() {
             warnings.push(format!(
                 "[plugins.meshtastic.radio] sets region = \"{region}\", which is not a \
@@ -1818,96 +1854,23 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 // ── CLI helpers — direct device config push ───────────────────────────────────
 
-/// Meshtastic region codes and their `RegionCode` enum values, from upstream
-/// `meshtastic/config.proto`.
-const REGION_CODES: &[(&str, i32)] = &[
-    ("US", 1),
-    ("EU_433", 2),
-    ("EU_868", 3),
-    ("CN", 4),
-    ("JP", 5),
-    ("ANZ", 6),
-    ("KR", 7),
-    ("TW", 8),
-    ("RU", 9),
-    ("IN", 10),
-    ("NZ_865", 11),
-    ("TH", 12),
-    ("LORA_24", 13),
-    ("UA_433", 14),
-    ("UA_868", 15),
-    ("MY_433", 16),
-    ("MY_919", 17),
-    ("SG_923", 18),
-    ("PH_433", 19),
-    ("PH_868", 20),
-    ("PH_915", 21),
-    ("ANZ_433", 22),
-    ("KZ_433", 23),
-    ("KZ_863", 24),
-    ("NP_865", 25),
-    ("BR_902", 26),
-    ("ITU1_2M", 27),
-    ("ITU2_2M", 28),
-    ("EU_866", 29),
-    ("EU_874", 30),
-    ("EU_917", 31),
-    ("EU_N_868", 32),
-    ("ITU3_2M", 33),
-    ("ITU1_70CM", 34),
-    ("ITU2_70CM", 35),
-    ("ITU3_70CM", 36),
-    ("ITU2_125CM", 37),
-];
-
-/// Meshtastic modem preset names and their `ModemPreset` enum values.
-const MODEM_PRESETS: &[(&str, i32)] = &[
-    ("LONG_FAST", 0),
-    ("LONG_SLOW", 1),
-    ("VERY_LONG_SLOW", 2),
-    ("MEDIUM_SLOW", 3),
-    ("MEDIUM_FAST", 4),
-    ("SHORT_SLOW", 5),
-    ("SHORT_FAST", 6),
-    ("LONG_MODERATE", 7),
-    ("SHORT_TURBO", 8),
-    ("LONG_TURBO", 9),
-    ("LITE_FAST", 10),
-    ("LITE_SLOW", 11),
-    ("NARROW_FAST", 12),
-    ("NARROW_SLOW", 13),
-];
+// Region and preset names come from the shared tables in
+// `bbs_plugin_api::meshtastic`, which the web admin and setup also use.
 
 /// `RegionCode` value for a known region name. `None` for "UNSET" and for
 /// names this build doesn't know.
 fn region_code(name: &str) -> Option<i32> {
-    REGION_CODES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, v)| *v)
+    bbs_plugin_api::meshtastic::region_by_name(name).map(|c| c.value)
 }
 
 /// Region name for a known, non-UNSET region code.
 fn region_int_to_str(code: i32) -> Option<&'static str> {
-    REGION_CODES
-        .iter()
-        .find(|(_, v)| *v == code)
-        .map(|(n, _)| *n)
+    bbs_plugin_api::meshtastic::region_by_value(code).map(|c| c.name)
 }
 
-fn preset_str_to_int(name: &str) -> i32 {
-    MODEM_PRESETS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map_or(0, |(_, v)| *v) // LONG_FAST
-}
-
-/// Preset name for a known modem preset value.
-fn preset_int_to_str(preset: i32) -> Option<&'static str> {
-    MODEM_PRESETS
-        .iter()
-        .find(|(_, v)| *v == preset)
-        .map(|(n, _)| *n)
+/// `ModemPreset` value for a known preset name, or `None`.
+fn preset_code(name: &str) -> Option<i32> {
+    bbs_plugin_api::meshtastic::preset_by_name(name).map(|c| c.value)
 }
 
 /// Result of [`apply_radio_from_config`].
@@ -1949,21 +1912,16 @@ pub async fn apply_radio_from_config(
     })?;
 
     let mut client = make_client(config, port_override, baud_override, addr_override)?;
-    let sent = run_admin_write(&mut client, move |node, passkey, synced| {
-        let current = synced.lora.as_ref().ok_or_else(|| {
-            "the device did not report its LoRa config during sync; \
-             not writing, to avoid overwriting its radio settings"
-                .to_owned()
-        })?;
-        for msg in config_warnings(current, &radio_cfg) {
+    let plan = move |_node: u32, synced: &SyncedConfig| {
+        let plan = plan_radio_apply(synced.lora.as_ref(), &radio_cfg)?;
+        for msg in &plan.warnings {
             eprintln!("warning: {msg}");
         }
-        let desired = merge_radio_config(current, &radio_cfg);
-        if desired == *current {
+        let Some((current, desired)) = plan.change else {
             return Ok(None);
-        }
+        };
         eprintln!(
-            "Pushing radio config (device -> new): use_preset {} -> {}, \
+            "Radio config to write (device -> new): use_preset {} -> {}, \
              modem_preset {} -> {}, region {} -> {}, hops {} -> {}, \
              tx_enabled {} -> {}, rx_boosted_gain {} -> {}, ignore_mqtt {} -> {}",
             current.use_preset,
@@ -1981,12 +1939,10 @@ pub async fn apply_radio_from_config(
             current.ignore_mqtt,
             desired.ignore_mqtt,
         );
-        Ok(Some(admin_set_lora_config(
-            node,
-            random_packet_id(),
-            desired,
-            passkey,
-        )))
+        Ok(Some(desired))
+    };
+    let sent = run_admin_write(&mut client, plan, |node, passkey, desired| {
+        admin_set_lora_config(node, random_packet_id(), desired, passkey)
     })
     .await?;
     Ok(if sent {
@@ -2022,20 +1978,46 @@ pub async fn apply_owner_from_config(
         "Pushing owner: long_name={:?}, short_name={:?}",
         user.long_name, user.short_name
     );
-    run_admin_write(&mut client, move |node, passkey, _synced| {
-        Ok(Some(admin_set_owner(
-            node,
-            random_packet_id(),
-            user.clone(),
-            passkey,
-        )))
-    })
+    run_admin_write(
+        &mut client,
+        move |_node, _synced| Ok(Some(user)),
+        |node, passkey, user| admin_set_owner(node, random_packet_id(), user, passkey),
+    )
     .await
     .map(|_| ())
 }
 
+/// What `node set-meshtastic-radio` will do, decided from the LoRa config the
+/// radio reported during sync.
+#[derive(Debug)]
+struct RadioPlan {
+    /// Warnings about the config to print first (see `config_warnings`).
+    warnings: Vec<String>,
+    /// `(current, desired)` when something changes, `None` when the radio
+    /// already matches and nothing is written.
+    change: Option<(proto::LoRaConfig, proto::LoRaConfig)>,
+}
+
+/// Decide the CLI radio write. Refuses when the radio didn't report its LoRa
+/// config, rather than guessing and overwriting its settings.
+fn plan_radio_apply(
+    synced: Option<&proto::LoRaConfig>,
+    radio_cfg: &MeshtasticRadioConfig,
+) -> Result<RadioPlan, String> {
+    let current = synced.ok_or_else(|| {
+        "the device did not report its LoRa config during sync; \
+         not writing, to avoid overwriting its radio settings"
+            .to_owned()
+    })?;
+    let desired = merge_radio_config(current, radio_cfg);
+    Ok(RadioPlan {
+        warnings: config_warnings(current, radio_cfg),
+        change: (desired != *current).then(|| (current.clone(), desired)),
+    })
+}
+
 /// Device config captured from the `want_config` sync stream by
-/// [`run_admin_write`], handed to its `build` callback.
+/// [`run_admin_write`], handed to its `plan` callback.
 #[derive(Debug, Default)]
 struct SyncedConfig {
     /// The device's current LoRa config, if it reported one.
@@ -2055,13 +2037,20 @@ struct SyncedConfig {
 /// admin message. The passkey is valid for ~300 s and must come from a recent
 /// get-response.
 ///
-/// `build` receives the node number, the passkey and the config captured during
-/// sync. It returns `Ok(None)` when there is nothing to write, in which case
-/// nothing is sent and this returns `Ok(false)`; it returns `Ok(true)` once a
-/// write was sent.
-async fn run_admin_write<F>(client: &mut stream::MeshtasticClient, build: F) -> Result<bool, String>
+/// `plan` runs as soon as sync completes, with the node number and the config
+/// captured during sync. It returns `Ok(None)` when there is nothing to write:
+/// nothing more is sent (not even the session-key request, so a no-op run
+/// doesn't wait on the radio) and this returns `Ok(false)`. Otherwise its
+/// value is handed to `build` with the passkey, the write is sent, and this
+/// returns `Ok(true)` (supply-drop-bbs-wat8.6).
+async fn run_admin_write<T, P, B>(
+    client: &mut stream::MeshtasticClient,
+    plan: P,
+    build: B,
+) -> Result<bool, String>
 where
-    F: FnOnce(u32, Vec<u8>, &SyncedConfig) -> Result<Option<proto::ToRadio>, String>,
+    P: FnOnce(u32, &SyncedConfig) -> Result<Option<T>, String>,
+    B: FnOnce(u32, Vec<u8>, T) -> proto::ToRadio,
 {
     use prost::Message as _;
     use proto::{
@@ -2077,6 +2066,9 @@ where
         let mut my_node_num: Option<u32> = None;
         let mut synced = SyncedConfig::default();
         let mut requested_key = false;
+        let mut plan = Some(plan);
+        let mut build = Some(build);
+        let mut planned: Option<T> = None;
         let sess_req_id = random_packet_id();
 
         cmd_tx
@@ -2104,6 +2096,14 @@ where
                             let Some(node) = my_node_num else {
                                 return Err("config sync completed without a node number".into());
                             };
+                            // Decide now, before asking the radio for anything.
+                            let Some(plan) = plan.take() else {
+                                return Err("admin write already planned".into());
+                            };
+                            let Some(value) = plan(node, &synced)? else {
+                                return Ok(false);
+                            };
+                            planned = Some(value);
                             // Step 2: request a session key to authorize the write.
                             cmd_tx
                                 .send(admin_get_session_key(node, sess_req_id))
@@ -2128,11 +2128,12 @@ where
                                         );
                                         if is_resp || !adm.session_passkey.is_empty() {
                                             let node = my_node_num.unwrap();
-                                            let Some(pkt) =
-                                                build(node, adm.session_passkey, &synced)?
+                                            let (Some(build), Some(value)) =
+                                                (build.take(), planned.take())
                                             else {
-                                                return Ok(false);
+                                                return Err("admin write already sent".into());
                                             };
+                                            let pkt = build(node, adm.session_passkey, value);
                                             cmd_tx
                                                 .send(pkt)
                                                 .await
@@ -4430,61 +4431,73 @@ serial_port = "/dev/ttyAMA0"
         assert_eq!(lora.modem_preset, 3);
     }
 
+    fn update(
+        region: Option<&str>,
+        preset: Option<&str>,
+    ) -> bbs_plugin_api::MeshtasticAutoApplyRadio {
+        bbs_plugin_api::MeshtasticAutoApplyRadio {
+            region: region.map(str::to_owned),
+            modem_preset: preset.map(str::to_owned),
+            hops: 4,
+            tx_enabled: true,
+            rx_boosted_gain: false,
+            ignore_mqtt: false,
+        }
+    }
+
     #[test]
-    fn mirror_of_custom_web_save_clears_the_pinned_preset() {
+    fn auto_apply_update_replaces_the_running_radio_section() {
         let mut radio = Some(MeshtasticRadioConfig {
             modem_preset: Some("LONG_FAST".into()),
             region: Some("US".into()),
             ..MeshtasticRadioConfig::default()
         });
-        let written = custom_device_lora();
-        mirror_lora_write(&mut radio, &written);
+        apply_auto_apply_update(&mut radio, &update(Some("EU_868"), None));
         let radio = radio.unwrap();
-        assert_eq!(radio.modem_preset, None);
+        assert_eq!(radio.modem_preset, None, "an unpinned save clears the pin");
         assert_eq!(radio.region.as_deref(), Some("EU_868"));
-    }
-
-    #[test]
-    fn mirror_of_preset_web_save_pins_the_preset() {
-        let mut radio = None;
-        let written = proto::LoRaConfig {
-            use_preset: true,
-            modem_preset: 3,
-            region: 1,
-            hop_limit: 4,
-            tx_enabled: true,
-            ..proto::LoRaConfig::default()
-        };
-        mirror_lora_write(&mut radio, &written);
-        let radio = radio.expect("a web save creates the radio section");
-        assert_eq!(radio.modem_preset.as_deref(), Some("MEDIUM_SLOW"));
-        assert_eq!(radio.region.as_deref(), Some("US"));
         assert_eq!(radio.hops, 4);
         assert!(!radio.rx_boosted_gain);
         assert!(!radio.ignore_mqtt);
     }
 
     #[test]
-    fn mirror_ignores_unknown_preset_and_unset_region() {
-        let mut radio = Some(MeshtasticRadioConfig {
-            modem_preset: Some("LONG_FAST".into()),
-            region: Some("EU_868".into()),
-            ..MeshtasticRadioConfig::default()
-        });
-        let written = proto::LoRaConfig {
-            use_preset: true,
-            modem_preset: 99,
-            region: 0,
-            ..custom_device_lora()
+    fn auto_apply_update_creates_the_section_and_pins_a_preset() {
+        let mut radio = None;
+        apply_auto_apply_update(&mut radio, &update(None, Some("MEDIUM_SLOW")));
+        let radio = radio.expect("a web save creates the radio section");
+        assert_eq!(radio.modem_preset.as_deref(), Some("MEDIUM_SLOW"));
+        assert_eq!(radio.region, None);
+    }
+
+    /// wat8.7: the operator stops pinning a preset while the radio is ON that
+    /// preset, then changes the radio to custom settings with the Meshtastic
+    /// app. The reconnect must not force the preset back.
+    #[test]
+    fn auto_apply_update_replaces_rather_than_merges_the_pin() {
+        let mut cfg = AutoApplyConfig {
+            radio: Some(MeshtasticRadioConfig {
+                modem_preset: Some("LONG_FAST".into()),
+                ..MeshtasticRadioConfig::default()
+            }),
+            short_name: None,
+            long_name: None,
         };
-        mirror_lora_write(&mut radio, &written);
-        let radio = radio.unwrap();
-        assert_eq!(radio.modem_preset, None, "an unknown preset is not pinned");
-        assert_eq!(
-            radio.region.as_deref(),
-            Some("EU_868"),
-            "UNSET never blanks it"
-        );
+        apply_auto_apply_update(&mut cfg.radio, &update(Some("EU_868"), None));
+        let mut deferred = Vec::new();
+        enqueue_auto_apply(&cfg, Some(&custom_device_lora()), None, None, &mut deferred);
+        // The update's hops/gain/MQTT differ from the radio's, so a write is
+        // queued, and it must keep the custom modem settings.
+        let lora = deferred
+            .iter()
+            .find_map(|w| match w {
+                DeferredWrite::Lora { lora, .. } => Some(lora),
+                _ => None,
+            })
+            .expect("hops differ, so a write is queued");
+        assert!(!lora.use_preset, "LONG_FAST must not be forced back");
+        assert_eq!(lora.bandwidth, 125);
+        assert_eq!(lora.hop_limit, 4);
     }
 
     /// The reconnect after a web "custom" save: the startup config pinned
@@ -4501,7 +4514,16 @@ serial_port = "/dev/ttyAMA0"
             long_name: None,
         };
         let device = custom_device_lora();
-        mirror_lora_write(&mut cfg.radio, &device);
+        // What the web sends after saving "don't manage the modem settings".
+        let saved = bbs_plugin_api::MeshtasticAutoApplyRadio {
+            region: Some("EU_868".into()),
+            modem_preset: None,
+            hops: 3,
+            tx_enabled: true,
+            rx_boosted_gain: true,
+            ignore_mqtt: true,
+        };
+        apply_auto_apply_update(&mut cfg.radio, &saved);
         let mut deferred = Vec::new();
         enqueue_auto_apply(&cfg, Some(&device), None, None, &mut deferred);
         assert!(!deferred
@@ -4773,23 +4795,118 @@ serial_port = "/dev/ttyAMA0"
         );
     }
 
+    // ── wat8.6: the CLI decides before asking the radio for a session key ───
+
     #[test]
-    fn preset_and_region_names_round_trip() {
-        for (name, value) in MODEM_PRESETS {
-            assert_eq!(preset_str_to_int(name), *value);
-            assert_eq!(preset_int_to_str(*value), Some(*name));
+    fn cli_plan_refuses_without_a_synced_lora_config() {
+        let err = plan_radio_apply(None, &MeshtasticRadioConfig::default()).unwrap_err();
+        assert!(err.contains("did not report its LoRa config"));
+    }
+
+    #[test]
+    fn cli_plan_is_a_no_op_when_the_radio_already_matches() {
+        let plan = plan_radio_apply(
+            Some(&custom_device_lora()),
+            &MeshtasticRadioConfig::default(),
+        )
+        .unwrap();
+        assert!(plan.change.is_none());
+        assert!(plan.warnings.is_empty());
+    }
+
+    #[test]
+    fn cli_plan_reports_the_change_and_warnings() {
+        let radio = MeshtasticRadioConfig {
+            modem_preset: Some("LONG_FAST".into()),
+            ..MeshtasticRadioConfig::default()
+        };
+        let plan = plan_radio_apply(Some(&custom_device_lora()), &radio).unwrap();
+        let (current, desired) = plan.change.expect("switching to a preset is a change");
+        assert!(!current.use_preset);
+        assert!(desired.use_preset);
+        assert_eq!(plan.warnings.len(), 1, "the custom-to-preset warning");
+    }
+
+    #[test]
+    fn transport_lookups_use_the_shared_tables() {
+        for c in bbs_plugin_api::meshtastic::REGIONS {
+            assert_eq!(region_code(c.name), Some(c.value));
+            assert_eq!(region_int_to_str(c.value), Some(c.name));
         }
-        for (name, value) in REGION_CODES {
-            assert_eq!(region_code(name), Some(*value));
-            assert_eq!(region_int_to_str(*value), Some(*name));
+        for c in bbs_plugin_api::meshtastic::MODEM_PRESETS {
+            assert_eq!(preset_code(c.name), Some(c.value));
         }
-        assert_eq!(
-            REGION_CODES.len(),
-            37,
-            "regions 1-37 from upstream config.proto"
-        );
         assert_eq!(region_code("UNSET"), None);
         assert_eq!(region_int_to_str(0), None);
-        assert_eq!(preset_int_to_str(99), None);
+        assert_eq!(preset_code("MAX_RANGE"), None);
+    }
+
+    // ── wat8.5: an unknown preset must never become LONG_FAST ───────────────
+
+    #[test]
+    fn merge_ignores_an_unknown_preset_and_warns() {
+        let current = custom_device_lora();
+        let radio = MeshtasticRadioConfig {
+            modem_preset: Some("MAX_RANGE".into()),
+            ..MeshtasticRadioConfig::default()
+        };
+        assert_eq!(
+            merge_radio_config(&current, &radio),
+            current,
+            "custom settings stay, nothing is forced"
+        );
+        let warnings = config_warnings(&current, &radio);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("not a Meshtastic preset"));
+    }
+
+    #[test]
+    fn newer_presets_apply_and_deprecated_ones_warn() {
+        let on_preset = proto::LoRaConfig {
+            use_preset: true,
+            ..custom_device_lora()
+        };
+        let with = |p: &str| MeshtasticRadioConfig {
+            modem_preset: Some(p.into()),
+            ..MeshtasticRadioConfig::default()
+        };
+        assert_eq!(
+            merge_radio_config(&on_preset, &with("MEDIUM_TURBO")).modem_preset,
+            16
+        );
+        assert!(config_warnings(&on_preset, &with("MEDIUM_TURBO")).is_empty());
+        let warnings = config_warnings(&on_preset, &with("LONG_SLOW"));
+        assert!(warnings.iter().any(|w| w.contains("deprecated")));
+    }
+
+    /// wat8.8: the event loop's handling of SetAutoApplyRadio — applied and
+    /// answered without touching the radio; anything else passes through.
+    #[test]
+    fn auto_apply_requests_are_taken_and_others_pass_through() {
+        let mut cfg = AutoApplyConfig {
+            radio: Some(MeshtasticRadioConfig {
+                modem_preset: Some("LONG_FAST".into()),
+                ..MeshtasticRadioConfig::default()
+            }),
+            short_name: None,
+            long_name: None,
+        };
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let req = MeshtasticAdminRequest::SetAutoApplyRadio {
+            radio: update(Some("EU_868"), None),
+            reply: tx,
+        };
+        assert!(take_auto_apply_request(&mut cfg, req).is_none());
+        assert_eq!(rx.try_recv().unwrap(), Ok(()));
+        let radio = cfg.radio.as_ref().unwrap();
+        assert_eq!(radio.modem_preset, None);
+        assert_eq!(radio.region.as_deref(), Some("EU_868"));
+
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let other = MeshtasticAdminRequest::GetLoRaConfig { reply: tx };
+        assert!(matches!(
+            take_auto_apply_request(&mut cfg, other),
+            Some(MeshtasticAdminRequest::GetLoRaConfig { .. })
+        ));
     }
 }

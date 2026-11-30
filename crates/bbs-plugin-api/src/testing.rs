@@ -78,6 +78,16 @@ pub struct MockHost {
     advert_location_state_calls: AtomicU64,
 }
 
+/// A Meshtastic call recorded by [`MockHost`] once
+/// [`MockHost::script_meshtastic`] is used.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MockMeshtasticCall {
+    /// `admin_set_meshtastic_lora` with this config.
+    SetLora(crate::admin::MeshtasticLoRaConfig),
+    /// `admin_set_meshtastic_auto_apply` with this radio section.
+    SetAutoApply(crate::admin::MeshtasticAutoApplyRadio),
+}
+
 struct MockHostState {
     /// Live sessions and their bound usernames (if any).
     sessions: Vec<MockSession>,
@@ -99,6 +109,13 @@ struct MockHostState {
     /// Every `admin_remove_meshtastic_favorite` call, in order — same
     /// rationale as `removed_meshcore_contacts`.
     removed_meshtastic_favorites: Vec<u32>,
+    /// `Some` once a test calls [`MockHost::script_meshtastic`]: the mock then
+    /// acts as a connected Meshtastic transport whose snapshot reports this
+    /// LoRa config (`None` inside = not reported yet). `None` (the default)
+    /// answers the Meshtastic admin calls with `NotSupported`, as before.
+    meshtastic_snapshot_lora: Option<Option<crate::admin::MeshtasticLoRaConfig>>,
+    /// Every Meshtastic LoRa write and auto-apply update, in call order.
+    meshtastic_calls: Vec<MockMeshtasticCall>,
     /// What `admin_account_level` answers per username, set with
     /// [`MockHost::set_account_level`]. An unscripted username answers
     /// `None`, as a real host does for an account it doesn't have.
@@ -166,6 +183,8 @@ impl MockHost {
                 process_delay: Duration::ZERO,
                 removed_meshcore_contacts: Vec::new(),
                 removed_meshtastic_favorites: Vec::new(),
+                meshtastic_snapshot_lora: None,
+                meshtastic_calls: Vec::new(),
                 account_levels: std::collections::HashMap::new(),
                 mesh_key_tx: None,
                 location: None,
@@ -335,6 +354,27 @@ impl MockHost {
             .clone()
     }
 
+    /// Act as a connected Meshtastic transport: the snapshot reports `lora`
+    /// (`None` = the radio hasn't reported its LoRa config yet), and LoRa
+    /// writes and auto-apply updates succeed and are recorded for
+    /// [`MockHost::meshtastic_calls`].
+    pub fn script_meshtastic(&self, lora: Option<crate::admin::MeshtasticLoRaConfig>) {
+        self.state
+            .lock()
+            .expect("mock poisoned")
+            .meshtastic_snapshot_lora = Some(lora);
+    }
+
+    /// Every Meshtastic LoRa write and auto-apply update so far, in order.
+    #[must_use]
+    pub fn meshtastic_calls(&self) -> Vec<MockMeshtasticCall> {
+        self.state
+            .lock()
+            .expect("mock poisoned")
+            .meshtastic_calls
+            .clone()
+    }
+
     /// The MeshCore transport's key-ops channel, if a real transport has
     /// called `register_mesh_key_ops` against this mock (e.g. after
     /// `MeshTransport::start`). Lets a test drive `key_rx`'s handler
@@ -491,6 +531,56 @@ impl Host for MockHost {
             .expect("mock poisoned")
             .removed_meshcore_contacts
             .push(pubkey);
+        Ok(())
+    }
+
+    /// Scripted by [`MockHost::script_meshtastic`]; `NotSupported` otherwise.
+    async fn admin_get_meshtastic_snapshot(
+        &self,
+    ) -> Result<crate::admin::MeshtasticDeviceSnapshot, HostError> {
+        match &self
+            .state
+            .lock()
+            .expect("mock poisoned")
+            .meshtastic_snapshot_lora
+        {
+            Some(lora) => Ok(crate::admin::MeshtasticDeviceSnapshot {
+                lora: lora.clone(),
+                ..Default::default()
+            }),
+            None => Err(HostError::NotSupported(
+                "admin_get_meshtastic_snapshot".into(),
+            )),
+        }
+    }
+
+    /// Recorded once scripted by [`MockHost::script_meshtastic`].
+    async fn admin_set_meshtastic_lora(
+        &self,
+        config: crate::admin::MeshtasticLoRaConfig,
+    ) -> Result<(), HostError> {
+        let mut st = self.state.lock().expect("mock poisoned");
+        if st.meshtastic_snapshot_lora.is_none() {
+            return Err(HostError::NotSupported("admin_set_meshtastic_lora".into()));
+        }
+        st.meshtastic_calls
+            .push(MockMeshtasticCall::SetLora(config));
+        Ok(())
+    }
+
+    /// Recorded once scripted by [`MockHost::script_meshtastic`].
+    async fn admin_set_meshtastic_auto_apply(
+        &self,
+        radio: crate::admin::MeshtasticAutoApplyRadio,
+    ) -> Result<(), HostError> {
+        let mut st = self.state.lock().expect("mock poisoned");
+        if st.meshtastic_snapshot_lora.is_none() {
+            return Err(HostError::NotSupported(
+                "admin_set_meshtastic_auto_apply".into(),
+            ));
+        }
+        st.meshtastic_calls
+            .push(MockMeshtasticCall::SetAutoApply(radio));
         Ok(())
     }
 
