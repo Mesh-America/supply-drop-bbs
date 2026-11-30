@@ -89,6 +89,16 @@ pub enum MeshtasticAdminRequest {
         /// One-shot channel to deliver the result back to the caller.
         reply: tokio::sync::oneshot::Sender<Result<crate::admin::MeshtasticSecurityInfo, String>>,
     },
+    /// Replace the transport's running copy of `[plugins.meshtastic.radio]`,
+    /// which it applies to the radio on each connect. Sent by the web admin
+    /// after it saves that section, so the running BBS applies what was saved.
+    /// Does not touch the radio and works while it is disconnected.
+    SetAutoApplyRadio {
+        /// The radio section as it now stands in `config.toml`.
+        radio: crate::admin::MeshtasticAutoApplyRadio,
+        /// One-shot channel to deliver the result back to the caller.
+        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+    },
     /// Fetch a combined snapshot (LoRa + owner + security) from the cache
     /// captured during the last connect-time sync. Answered instantly without a
     /// device round-trip.
@@ -878,12 +888,35 @@ pub trait Host: Send + Sync {
     }
 
     /// Push a new LoRa radio config to the Meshtastic device.
+    ///
+    /// This only writes the radio. The transport re-applies
+    /// `[plugins.meshtastic.radio]` each time it connects, and a LoRa write
+    /// reboots the radio, so a caller that changes settings that section
+    /// covers (region, modem preset, hops, TX, RX boosted gain, MQTT) must
+    /// first save the section and call
+    /// [`Host::admin_set_meshtastic_auto_apply`], or the reconnect undoes the
+    /// write (GitHub issue #418). The web admin does both.
     async fn admin_set_meshtastic_lora(
         &self,
         config: MeshtasticLoRaConfig,
     ) -> Result<(), HostError> {
         let _ = config;
         Err(HostError::NotSupported("admin_set_meshtastic_lora".into()))
+    }
+
+    /// Replace the Meshtastic transport's running copy of
+    /// `[plugins.meshtastic.radio]` (what it applies to the radio on each
+    /// connect) with `radio`, the section as just saved to `config.toml`.
+    /// Doesn't write to the radio. Returns `NotSupported` when no Meshtastic
+    /// transport is running (there is no running copy to update).
+    async fn admin_set_meshtastic_auto_apply(
+        &self,
+        radio: crate::admin::MeshtasticAutoApplyRadio,
+    ) -> Result<(), HostError> {
+        let _ = radio;
+        Err(HostError::NotSupported(
+            "admin_set_meshtastic_auto_apply".into(),
+        ))
     }
 
     /// Fetch the Meshtastic device's owner/user info (long name, short name,

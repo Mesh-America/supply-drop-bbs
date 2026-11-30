@@ -287,7 +287,7 @@ pub struct MeshRadioParams {
 }
 
 /// Meshtastic LoRa radio configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeshtasticLoRaConfig {
     /// Whether to use a built-in modem preset instead of custom parameters.
     pub use_preset: bool,
@@ -346,6 +346,30 @@ pub struct MeshtasticSecurityInfo {
     pub public_key_hex: String,
     /// Whether the legacy insecure admin channel is enabled.
     pub admin_channel_enabled: bool,
+}
+
+/// The Meshtastic transport's running copy of `[plugins.meshtastic.radio]`,
+/// which it applies to the radio each time it connects.
+///
+/// The web admin sends this after it saves the section to `config.toml`, so
+/// the running BBS applies exactly what was saved without a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshtasticAutoApplyRadio {
+    /// Region name (see [`crate::meshtastic::REGIONS`]), or `None` to leave
+    /// the radio's region alone.
+    pub region: Option<String>,
+    /// Modem preset name (see [`crate::meshtastic::MODEM_PRESETS`]) to put
+    /// the radio in preset mode with, or `None` to leave its modem settings
+    /// (preset or custom) alone.
+    pub modem_preset: Option<String>,
+    /// Hop limit for packets this node originates.
+    pub hops: u32,
+    /// Whether the transmitter is enabled.
+    pub tx_enabled: bool,
+    /// SX126x RX boosted gain.
+    pub rx_boosted_gain: bool,
+    /// Ignore packets that arrived over MQTT.
+    pub ignore_mqtt: bool,
 }
 
 /// A combined snapshot of the connected Meshtastic device's settings, served

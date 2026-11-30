@@ -284,6 +284,9 @@ struct AppState {
     /// mutex, not `std::sync::Mutex`, since the guard must be held across
     /// `.await` points (file I/O, running migrations against the upload).
     restore_lock: tokio::sync::Mutex<()>,
+    /// Serialises Meshtastic radio saves, so the file, the running transport's
+    /// copy and the radio see concurrent saves in the same order.
+    meshtastic_radio_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set once a confirmed restore has scheduled the process exit. The exit
     /// happens shortly after the confirm releases `restore_lock`, so this
     /// keeps a queued restore request from overwriting the confirmed file in
@@ -326,6 +329,7 @@ impl AppState {
             data_dir: std::sync::Mutex::new(None),
             audit_archive_dir: std::sync::Mutex::new(None),
             restore_lock: tokio::sync::Mutex::new(()),
+            meshtastic_radio_lock: Arc::new(tokio::sync::Mutex::new(())),
             restore_confirmed: AtomicBool::new(false),
             boot_id: Uuid::new_v4().to_string(),
             sessions: Mutex::new(HashMap::new()),
@@ -3682,93 +3686,51 @@ async fn api_apply_radio_config(
 /// unknown code (never saved as "UNSET": that would be written back to the
 /// device as region 0 on the next connect, which disables TX).
 fn meshtastic_region_name(n: i32) -> Option<&'static str> {
-    Some(match n {
-        1 => "US",
-        2 => "EU_433",
-        3 => "EU_868",
-        4 => "CN",
-        5 => "JP",
-        6 => "ANZ",
-        7 => "KR",
-        8 => "TW",
-        9 => "RU",
-        10 => "IN",
-        11 => "NZ_865",
-        12 => "TH",
-        13 => "LORA_24",
-        14 => "UA_433",
-        15 => "UA_868",
-        16 => "MY_433",
-        17 => "MY_919",
-        18 => "SG_923",
-        19 => "PH_433",
-        20 => "PH_868",
-        21 => "PH_915",
-        22 => "ANZ_433",
-        23 => "KZ_433",
-        24 => "KZ_863",
-        25 => "NP_865",
-        26 => "BR_902",
-        27 => "ITU1_2M",
-        28 => "ITU2_2M",
-        29 => "EU_866",
-        30 => "EU_874",
-        31 => "EU_917",
-        32 => "EU_N_868",
-        33 => "ITU3_2M",
-        34 => "ITU1_70CM",
-        35 => "ITU2_70CM",
-        36 => "ITU3_70CM",
-        37 => "ITU2_125CM",
-        _ => return None,
-    })
+    bbs_plugin_api::meshtastic::region_by_value(n).map(|c| c.name)
 }
 
 /// Preset name for a known Meshtastic modem preset value, or `None` for an
 /// unknown one (never guessed as LONG_FAST: a guess would be saved to
 /// config.toml and forced onto the device on every connect).
 fn meshtastic_preset_name(n: i32) -> Option<&'static str> {
-    Some(match n {
-        0 => "LONG_FAST",
-        1 => "LONG_SLOW",
-        2 => "VERY_LONG_SLOW",
-        3 => "MEDIUM_SLOW",
-        4 => "MEDIUM_FAST",
-        5 => "SHORT_SLOW",
-        6 => "SHORT_FAST",
-        7 => "LONG_MODERATE",
-        8 => "SHORT_TURBO",
-        9 => "LONG_TURBO",
-        10 => "LITE_FAST",
-        11 => "LITE_SLOW",
-        12 => "NARROW_FAST",
-        13 => "NARROW_SLOW",
-        _ => return None,
-    })
+    bbs_plugin_api::meshtastic::preset_by_value(n).map(|c| c.name)
 }
 
-/// Write the Meshtastic radio settings into `[plugins.meshtastic.radio]`
-/// in the operator config file.  Returns `Ok(true)` when written,
-/// `Ok(false)` when no config path is configured.
-///
-/// `preset_int` is `Some` only when the device is being put in preset mode.
-/// `None`, or an unknown preset value, removes `modem_preset` from the file, so
-/// the BBS leaves the device's modem settings alone on connect instead of
-/// forcing a preset over custom LoRa settings (GitHub issue #418). The running
-/// transport mirrors the same rules (`mirror_lora_write` in bbs-meshtastic).
-#[allow(clippy::too_many_arguments)]
-async fn save_meshtastic_radio_to_config(
-    config_path: &Option<String>,
+/// What a web save does to `modem_preset` in `[plugins.meshtastic.radio]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresetSave {
+    /// Leave the line as it is (the save didn't touch the modem settings).
+    Keep,
+    /// Pin this known `ModemPreset` value: the BBS keeps the radio on it.
+    Pin(i32),
+    /// Remove the line: the BBS leaves the radio's modem settings alone on
+    /// connect instead of forcing a preset over them (GitHub issue #418).
+    Unpin,
+}
+
+/// What a web save writes into `[plugins.meshtastic.radio]`.
+#[derive(Debug, Clone, Copy)]
+struct MeshtasticRadioSave {
+    /// Region code; UNSET (0) or an unknown code leaves the saved region as is.
     region_int: i32,
-    preset_int: Option<i32>,
+    preset: PresetSave,
     hops: u32,
     rx_boosted_gain: bool,
     ignore_mqtt: bool,
     tx_enabled: bool,
-) -> Result<bool, String> {
+}
+
+/// Write the Meshtastic radio settings into `[plugins.meshtastic.radio]` in
+/// the operator config file. Returns the section as it now stands in the file
+/// (`Ok(Some(..))`), which is what the running transport is then told to
+/// apply, or `Ok(None)` when no config path is configured.
+async fn save_meshtastic_radio_to_config(
+    config_path: &Option<String>,
+    save: MeshtasticRadioSave,
+) -> Result<Option<bbs_plugin_api::MeshtasticAutoApplyRadio>, String> {
     let path = match config_path {
         Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
-        _ => return Ok(false),
+        _ => return Ok(None),
     };
     // Read through write is one locked critical section — see
     // api_patch_config's comment (same rationale, supply-drop-bbs / #227).
@@ -3777,7 +3739,7 @@ async fn save_meshtastic_radio_to_config(
     // variant would block that handler's tokio worker thread on lock
     // contention and the read/write themselves.
     let path_for_closure = path.clone();
-    bbs_core::config_lock::with_config_lock(&path, move || {
+    let section = bbs_core::config_lock::with_config_lock(&path, move || {
         let raw = std::fs::read_to_string(&path_for_closure)?;
         let mut doc = raw
             .parse::<toml_edit::DocumentMut>()
@@ -3794,45 +3756,82 @@ async fn save_meshtastic_radio_to_config(
             bbs_core::toml_util::ensure_subtable(mt, "radio").map_err(std::io::Error::other)?;
 
         // An UNSET or unknown region leaves the saved region as it is.
-        if let Some(region) = meshtastic_region_name(region_int) {
+        if let Some(region) = meshtastic_region_name(save.region_int) {
             radio.insert(
                 "region",
                 toml_edit::Item::Value(toml_edit::Value::from(region)),
             );
         }
-        match preset_int.and_then(meshtastic_preset_name) {
-            Some(name) => {
-                radio.insert(
-                    "modem_preset",
-                    toml_edit::Item::Value(toml_edit::Value::from(name)),
-                );
-            }
-            None => {
+        match save.preset {
+            PresetSave::Keep => {}
+            PresetSave::Pin(p) => match meshtastic_preset_name(p) {
+                Some(name) => {
+                    radio.insert(
+                        "modem_preset",
+                        toml_edit::Item::Value(toml_edit::Value::from(name)),
+                    );
+                }
+                // Never guess a name for an unknown value.
+                None => {
+                    radio.remove("modem_preset");
+                }
+            },
+            PresetSave::Unpin => {
                 radio.remove("modem_preset");
             }
         }
         radio.insert(
             "hops",
-            toml_edit::Item::Value(toml_edit::Value::from(hops as i64)),
+            toml_edit::Item::Value(toml_edit::Value::from(i64::from(save.hops))),
         );
         radio.insert(
             "rx_boosted_gain",
-            toml_edit::Item::Value(toml_edit::Value::from(rx_boosted_gain)),
+            toml_edit::Item::Value(toml_edit::Value::from(save.rx_boosted_gain)),
         );
         radio.insert(
             "ignore_mqtt",
-            toml_edit::Item::Value(toml_edit::Value::from(ignore_mqtt)),
+            toml_edit::Item::Value(toml_edit::Value::from(save.ignore_mqtt)),
         );
         radio.insert(
             "tx_enabled",
-            toml_edit::Item::Value(toml_edit::Value::from(tx_enabled)),
+            toml_edit::Item::Value(toml_edit::Value::from(save.tx_enabled)),
         );
+        let section = bbs_plugin_api::MeshtasticAutoApplyRadio {
+            region: radio
+                .get("region")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            modem_preset: radio
+                .get("modem_preset")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            hops: save.hops,
+            tx_enabled: save.tx_enabled,
+            rx_boosted_gain: save.rx_boosted_gain,
+            ignore_mqtt: save.ignore_mqtt,
+        };
 
-        bbs_core::config_lock::atomic_write_file(&path_for_closure, doc.to_string().as_bytes())
+        bbs_core::config_lock::atomic_write_file(&path_for_closure, doc.to_string().as_bytes())?;
+        Ok(section)
     })
     .await
     .map_err(|e| format!("{e}"))?;
-    Ok(true)
+    Ok(Some(section))
+}
+
+/// The preset `[plugins.meshtastic.radio]` pins in the config file, as its
+/// `ModemPreset` value. `None` when nothing (or an unknown name) is pinned,
+/// or the file can't be read.
+fn meshtastic_pinned_preset(config_path: &Option<String>) -> Option<i32> {
+    let path = config_path.as_deref().filter(|p| !p.is_empty())?;
+    let doc = read_config_toml(path).ok()?;
+    let name = doc
+        .get("plugins")?
+        .get("meshtastic")?
+        .get("radio")?
+        .get("modem_preset")?
+        .as_str()?;
+    bbs_plugin_api::meshtastic::preset_by_name(name).map(|c| c.value)
 }
 
 /// Write short_name and/or long_name into `[plugins.meshtastic]`
@@ -3931,7 +3930,20 @@ async fn api_get_meshtastic_device(
         return (StatusCode::FORBIDDEN, Json(json_error("sysop required"))).into_response();
     }
     match state.host.admin_get_meshtastic_snapshot().await {
-        Ok(snapshot) => Json(snapshot).into_response(),
+        Ok(snapshot) => {
+            // Add the preset config.toml pins, so the page shows what the BBS
+            // will do on connect, not just what the radio is on (wat8.7).
+            let config_path = state.config.config_path.clone();
+            let pinned =
+                tokio::task::spawn_blocking(move || meshtastic_pinned_preset(&config_path))
+                    .await
+                    .unwrap_or(None);
+            let mut body = serde_json::to_value(snapshot).unwrap_or_default();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("pinned_modem_preset".into(), serde_json::json!(pinned));
+            }
+            Json(body).into_response()
+        }
         Err(HostError::NotSupported(_)) | Err(HostError::Internal(_)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json_error("Meshtastic transport not connected")),
@@ -3953,7 +3965,20 @@ async fn api_get_meshtastic_radio_config(
         return (StatusCode::FORBIDDEN, Json(json_error("sysop required"))).into_response();
     }
     match state.host.admin_get_meshtastic_lora().await {
-        Ok(config) => Json(config).into_response(),
+        Ok(config) => {
+            // Also report the pinned preset, so a refresh shows what the BBS
+            // will do on connect even if the page's snapshot load failed.
+            let config_path = state.config.config_path.clone();
+            let pinned =
+                tokio::task::spawn_blocking(move || meshtastic_pinned_preset(&config_path))
+                    .await
+                    .unwrap_or(None);
+            let mut body = serde_json::to_value(config).unwrap_or_default();
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("pinned_modem_preset".into(), serde_json::json!(pinned));
+            }
+            Json(body).into_response()
+        }
         Err(HostError::NotSupported(_)) | Err(HostError::Internal(_)) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json_error("Meshtastic transport not connected")),
@@ -3967,54 +3992,292 @@ async fn api_get_meshtastic_radio_config(
     }
 }
 
+/// PATCH body for `/meshtastic-radio-config`. Every field is optional: the
+/// handler merges the body onto the radio's current LoRa config, so a field
+/// left out keeps the radio's value (supply-drop-bbs-wat8.2). A client that
+/// sends the full `MeshtasticLoRaConfig` still works.
+#[derive(Debug, Default, Deserialize)]
+struct PatchMeshtasticRadioBody {
+    use_preset: Option<bool>,
+    modem_preset: Option<i32>,
+    bandwidth: Option<u32>,
+    spread_factor: Option<u32>,
+    coding_rate: Option<u32>,
+    frequency_offset: Option<f32>,
+    region: Option<i32>,
+    hop_limit: Option<u32>,
+    tx_enabled: Option<bool>,
+    tx_power: Option<i32>,
+    channel_num: Option<u32>,
+    override_frequency: Option<f32>,
+    sx126x_rx_boosted_gain: Option<bool>,
+    ignore_mqtt: Option<bool>,
+    /// Whether the BBS keeps the radio on its modem preset (pins
+    /// `modem_preset` in config.toml) or leaves the modem settings alone.
+    /// When left out: a body with no `use_preset` or `modem_preset` keeps the
+    /// pin as it is; otherwise (older clients) it pins exactly when the merged
+    /// config is a known preset.
+    manage_preset: Option<bool>,
+}
+
+impl PatchMeshtasticRadioBody {
+    /// The body overlaid onto `base`.
+    fn onto(
+        &self,
+        base: &bbs_plugin_api::MeshtasticLoRaConfig,
+    ) -> bbs_plugin_api::MeshtasticLoRaConfig {
+        bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: self.use_preset.unwrap_or(base.use_preset),
+            modem_preset: self.modem_preset.unwrap_or(base.modem_preset),
+            bandwidth: self.bandwidth.unwrap_or(base.bandwidth),
+            spread_factor: self.spread_factor.unwrap_or(base.spread_factor),
+            coding_rate: self.coding_rate.unwrap_or(base.coding_rate),
+            frequency_offset: self.frequency_offset.unwrap_or(base.frequency_offset),
+            region: self.region.unwrap_or(base.region),
+            hop_limit: self.hop_limit.unwrap_or(base.hop_limit),
+            tx_enabled: self.tx_enabled.unwrap_or(base.tx_enabled),
+            tx_power: self.tx_power.unwrap_or(base.tx_power),
+            channel_num: self.channel_num.unwrap_or(base.channel_num),
+            override_frequency: self.override_frequency.unwrap_or(base.override_frequency),
+            sx126x_rx_boosted_gain: self
+                .sx126x_rx_boosted_gain
+                .unwrap_or(base.sx126x_rx_boosted_gain),
+            ignore_mqtt: self.ignore_mqtt.unwrap_or(base.ignore_mqtt),
+        }
+    }
+}
+
+/// Check a merged LoRa config before anything is saved or sent, with the same
+/// rules the transport enforces (`lora_for_web_write` in bbs-meshtastic):
+/// never region 0 (UNSET stops the radio transmitting; 0 keeps the radio's
+/// region), no unknown region or preset unless it is the radio's own, and no
+/// custom mode without modem values (a radio on a preset reports them as 0).
+fn validate_meshtastic_lora(
+    merged: &mut bbs_plugin_api::MeshtasticLoRaConfig,
+    current: &bbs_plugin_api::MeshtasticLoRaConfig,
+) -> Result<(), String> {
+    let current_region = current.region;
+    if merged.region == 0 {
+        merged.region = current_region;
+    }
+    if merged.region == 0 {
+        return Err("the radio has no region set; choose your region before saving".into());
+    }
+    if meshtastic_region_name(merged.region).is_none() && merged.region != current_region {
+        return Err(format!("unknown region code {}", merged.region));
+    }
+    // An unknown preset is never sent unless the radio is already on it.
+    if merged.use_preset
+        && meshtastic_preset_name(merged.modem_preset).is_none()
+        && !(current.use_preset && current.modem_preset == merged.modem_preset)
+    {
+        return Err(format!("unknown modem preset {}", merged.modem_preset));
+    }
+    if !merged.use_preset
+        && (merged.bandwidth == 0 || merged.spread_factor == 0 || merged.coding_rate == 0)
+    {
+        return Err(
+            "custom modem settings need a bandwidth, spreading factor and coding rate; \
+             load the current settings from the device first, or choose a modem preset"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 async fn api_patch_meshtastic_radio_config(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<CurrentUser>,
-    Json(config): Json<bbs_plugin_api::MeshtasticLoRaConfig>,
+    Json(body): Json<PatchMeshtasticRadioBody>,
 ) -> Response {
     if user.permission_level < 100 {
         return (StatusCode::FORBIDDEN, Json(json_error("sysop required"))).into_response();
     }
+    let bad_request = |msg: &str| (StatusCode::BAD_REQUEST, Json(json_error(msg))).into_response();
+    // One save at a time: two concurrent saves could otherwise reach the file
+    // in one order and the running transport in the other, leaving the BBS
+    // applying a section the file no longer has.
+    // An owned guard, so the spawned save task below can hold it even if this
+    // handler is dropped (client disconnect) part-way through.
+    let radio_guard = state.meshtastic_radio_lock.clone().lock_owned().await;
 
-    // Custom modem settings are written to the radio exactly as sent. A radio
-    // on a preset reports bandwidth, spreading factor and coding rate as 0, so
-    // a custom-mode request carrying zeros would put the radio on an invalid
-    // modem config and take it off the mesh (#418). Refuse it before saving
-    // or writing anything.
-    if !config.use_preset
-        && (config.bandwidth == 0 || config.spread_factor == 0 || config.coding_rate == 0)
-    {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json_error(
-                "custom modem settings need a bandwidth, spreading factor and coding rate; \
-                 load the current settings from the device first, or choose a modem preset",
-            )),
-        )
+    // The radio's current LoRa config, if the transport has it. The body is
+    // merged onto it, so fields the page leaves out keep the radio's values.
+    let current = state
+        .host
+        .admin_get_meshtastic_snapshot()
+        .await
+        .ok()
+        .and_then(|s| s.lora);
+    let merged = match &current {
+        Some(current) => {
+            let mut merged = body.onto(current);
+            if let Err(e) = validate_meshtastic_lora(&mut merged, current) {
+                return bad_request(&e);
+            }
+            Some(merged)
+        }
+        None => None,
+    };
+
+    // What goes into config.toml. Without the radio's config, the body must
+    // carry the settings the file holds, and is checked on its own.
+    let (region_int, use_preset, modem_preset, hops, tx_enabled, rx_boosted_gain, ignore_mqtt) =
+        match &merged {
+            Some(m) => (
+                m.region,
+                m.use_preset,
+                m.modem_preset,
+                m.hop_limit,
+                m.tx_enabled,
+                m.sx126x_rx_boosted_gain,
+                m.ignore_mqtt,
+            ),
+            None => {
+                let (Some(h), Some(tx), Some(rx), Some(mqtt)) = (
+                    body.hop_limit,
+                    body.tx_enabled,
+                    body.sx126x_rx_boosted_gain,
+                    body.ignore_mqtt,
+                ) else {
+                    return bad_request(
+                        "the radio hasn't reported its settings, so hop_limit, tx_enabled, \
+                         sx126x_rx_boosted_gain and ignore_mqtt are all required",
+                    );
+                };
+                let region = body.region.unwrap_or(0);
+                if region != 0 && meshtastic_region_name(region).is_none() {
+                    return bad_request(&format!("unknown region code {region}"));
+                }
+                (
+                    region,
+                    body.use_preset.unwrap_or(false),
+                    body.modem_preset.unwrap_or(0),
+                    h,
+                    tx,
+                    rx,
+                    mqtt,
+                )
+            }
+        };
+
+    // What happens to the pinned preset (wat8.7). "Don't manage" unpins even
+    // if the radio is on a preset right now. A body that says nothing about
+    // the modem leaves the pin alone, whatever mode the radio is in.
+    let known_preset = use_preset && meshtastic_preset_name(modem_preset).is_some();
+    let says_modem = body.use_preset.is_some() || body.modem_preset.is_some();
+    let preset = match body.manage_preset {
+        Some(false) => PresetSave::Unpin,
+        Some(true) if known_preset => PresetSave::Pin(modem_preset),
+        Some(true) => {
+            return bad_request("manage_preset needs use_preset and a known modem_preset");
+        }
+        None if !says_modem => PresetSave::Keep,
+        // Older clients send the whole config: pin exactly when it's a preset.
+        None if known_preset => PresetSave::Pin(modem_preset),
+        None => PresetSave::Unpin,
+    };
+    let save = MeshtasticRadioSave {
+        region_int,
+        preset,
+        hops,
+        rx_boosted_gain,
+        ignore_mqtt,
+        tx_enabled,
+    };
+
+    // Save first, then tell the running transport what it now applies on each
+    // connect (before the radio write, so the reconnect after the write's
+    // reboot uses it — #418, wat8.7). Both run in a spawned task the handler
+    // awaits, so a client that disconnects mid-save can't leave the file
+    // updated and the running copy stale. Nothing goes to the transport when
+    // nothing was saved: the running copy then still matches the file.
+    let config_path = state.config.config_path.clone();
+    let host = state.host.clone();
+    let persisted = tokio::spawn(async move {
+        // The task owns the lock while it saves and updates the transport,
+        // and hands it back for the radio write.
+        let guard = radio_guard;
+        let saved = save_meshtastic_radio_to_config(&config_path, save).await?;
+        let update = match &saved {
+            Some(section) => Some(host.admin_set_meshtastic_auto_apply(section.clone()).await),
+            None => None,
+        };
+        Ok::<_, String>((saved.is_some(), update, guard))
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(format!(
+            "the save task failed ({e}); config.toml may or may not have been updated"
+        ))
+    });
+    let (saved_to_file, update, _radio_guard) = match persisted {
+        Ok(p) => p,
+        // If config.toml can't be written, send nothing to the radio: a radio
+        // write without a matching config would be undone by the next connect
+        // or restart (e3et, wat8.3).
+        Err(e) => {
+            tracing::warn!("meshtastic radio: could not save to config.toml: {e}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json_error(&format!(
+                    "Could not save config.toml ({e}). Nothing was sent to the radio."
+                ))),
+            )
+                .into_response();
+        }
+    };
+    // If the running transport didn't take the update, don't write the radio
+    // either: the reboot that follows a LoRa write would re-apply the old
+    // settings. NotSupported means no transport is running, so there is no
+    // running copy to be stale.
+    if let Some(Err(e)) = &update {
+        if !matches!(e, HostError::NotSupported(_)) {
+            tracing::warn!("meshtastic radio: could not update the running transport: {e}");
+            return Json(serde_json::json!({
+                "ok": true,
+                "saved": true,
+                "applied": false,
+                "confirmed": false,
+                "message": format!(
+                    "Saved to config.toml, but the running BBS didn't take the update ({e}), \
+                     so nothing was sent to the radio. Restart the BBS to apply the saved \
+                     settings."
+                ),
+            }))
             .into_response();
+        }
     }
 
-    // Always save the settings to config.toml first. modem_preset is only
-    // kept when the device is being put in preset mode; otherwise it is
-    // removed so the next connect doesn't force a preset over custom LoRa
-    // settings (#418).
-    let config_path = &state.config.config_path;
-    let saved = save_meshtastic_radio_to_config(
-        config_path,
-        config.region,
-        config.use_preset.then_some(config.modem_preset),
-        config.hop_limit,
-        config.sx126x_rx_boosted_gain,
-        config.ignore_mqtt,
-        config.tx_enabled,
-    )
-    .await;
-    if let Err(ref e) = saved {
-        tracing::warn!("meshtastic radio: could not save to config.toml: {e}");
-    }
+    let Some(merged) = merged else {
+        // Nothing to write to: the radio isn't connected or hasn't synced.
+        return if saved_to_file {
+            Json(serde_json::json!({
+                "ok": true,
+                "saved": true,
+                "applied": false,
+                "confirmed": false,
+                "message": "Saved to config.toml. The radio hasn't reported its settings \
+                            (it may not be connected), so nothing was sent to it. The saved \
+                            region, modem preset, hop limit, TX, RX boosted gain and MQTT \
+                            settings are applied when the BBS next connects to it (or after a \
+                            restart, if the Meshtastic transport isn't running); TX power, \
+                            channel and frequency changes are not kept.",
+            }))
+            .into_response()
+        } else {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json_error(
+                    "Nothing was saved: no config file is set and the radio hasn't reported \
+                     its settings.",
+                )),
+            )
+                .into_response()
+        };
+    };
 
-    // Then try to push to the live device via the transport.
-    match state.host.admin_set_meshtastic_lora(config).await {
+    match state.host.admin_set_meshtastic_lora(merged).await {
         Ok(()) => {
             // Read back the device's actual config to confirm the write landed.
             // A LoRa parameter *change* makes the device reboot, in which case
@@ -4023,7 +4286,7 @@ async fn api_patch_meshtastic_radio_config(
             match state.host.admin_get_meshtastic_lora().await {
                 Ok(device) => Json(serde_json::json!({
                     "ok": true,
-                    "saved": saved.is_ok(),
+                    "saved": saved_to_file,
                     "applied": true,
                     "confirmed": true,
                     "device_config": device,
@@ -4031,48 +4294,40 @@ async fn api_patch_meshtastic_radio_config(
                 .into_response(),
                 Err(_) => Json(serde_json::json!({
                     "ok": true,
-                    "saved": saved.is_ok(),
+                    "saved": saved_to_file,
                     "applied": true,
                     "confirmed": false,
                     "message": "Settings sent. The device may be rebooting to apply them; \
-                                use \"Load from device\" in a few seconds to confirm.",
+                                use \"refresh from device\" in a few seconds to confirm.",
                 }))
                 .into_response(),
             }
         }
-        Err(e @ (HostError::NotSupported(_) | HostError::Internal(_))) => {
-            // The radio didn't take the write now (not connected, still
-            // syncing, or the transport refused it) — that's OK if we saved
-            // to config. Say why, rather than always blaming the connection.
-            if saved.unwrap_or(false) {
+        Err(e) => {
+            if saved_to_file {
                 Json(serde_json::json!({
                     "ok": true,
                     "saved": true,
                     "applied": false,
                     "confirmed": false,
                     "message": format!(
-                        "Saved to config.toml, but the radio didn't take the settings now ({e}). \
-                         The saved settings are applied when the BBS next connects to the radio \
-                         (or, if the Meshtastic transport isn't running, after the BBS is \
-                         restarted)."
+                        "Saved to config.toml, but the radio didn't take the settings now \
+                         ({e}). The saved settings are applied when the BBS next connects \
+                         to it."
                     ),
                 }))
                 .into_response()
             } else {
                 (
                     StatusCode::SERVICE_UNAVAILABLE,
-                    Json(json_error(
-                        "Meshtastic transport not connected and no config path configured",
-                    )),
+                    Json(json_error(&format!(
+                        "The radio didn't take the settings ({e}), and no config file is set, \
+                         so nothing was saved."
+                    ))),
                 )
                     .into_response()
             }
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json_error(&format!("{e}"))),
-        )
-            .into_response(),
     }
 }
 
@@ -5370,7 +5625,7 @@ async fn api_plugin_logs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bbs_plugin_api::testing::MockHost;
+    use bbs_plugin_api::testing::{MockHost, MockMeshtasticCall};
 
     fn test_state() -> (Arc<AppState>, Arc<MockHost>) {
         let mock = Arc::new(MockHost::new());
@@ -7532,7 +7787,18 @@ mod tests {
         }
     }
 
-    // ── #418: the web save must not pin a preset over custom LoRa ───────────
+    // ── #418 / wat8: Meshtastic radio save ─────────────────────────────────
+
+    fn radio_save(region_int: i32, preset_int: Option<i32>) -> MeshtasticRadioSave {
+        MeshtasticRadioSave {
+            region_int,
+            preset: preset_int.map_or(PresetSave::Unpin, PresetSave::Pin),
+            hops: 3,
+            rx_boosted_gain: true,
+            ignore_mqtt: true,
+            tx_enabled: true,
+        }
+    }
 
     async fn save_radio_and_read_back(initial: &str, preset: Option<i32>) -> toml::Value {
         // A temp dir, not a temp file: the config lock and atomic write leave
@@ -7541,10 +7807,10 @@ mod tests {
         let file = dir.path().join("config.toml");
         std::fs::write(&file, initial).unwrap();
         let path = Some(file.to_string_lossy().into_owned());
-        let saved = save_meshtastic_radio_to_config(&path, 3, preset, 3, true, true, true)
+        let saved = save_meshtastic_radio_to_config(&path, radio_save(3, preset))
             .await
             .unwrap();
-        assert!(saved);
+        assert!(saved.is_some());
         let text = std::fs::read_to_string(&file).unwrap();
         toml::from_str(&text).unwrap()
     }
@@ -7574,72 +7840,26 @@ mod tests {
         );
     }
 
-    /// A custom-mode PATCH with the zeros a preset-mode radio reports is
-    /// refused before anything is saved or sent to the radio (#418).
-    #[tokio::test]
-    async fn meshtastic_radio_patch_rejects_custom_mode_with_zero_modem_values() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("config.toml");
-        let original = "[plugins.meshtastic.radio]\nmodem_preset = \"LONG_FAST\"\n";
-        std::fs::write(&file, original).unwrap();
-        let host: Arc<dyn Host> = Arc::new(MockHost::new());
-        let state = Arc::new(AppState::new(
-            host,
-            WebConfig {
-                config_path: Some(file.to_string_lossy().into_owned()),
-                ..WebConfig::default()
-            },
-        ));
-        let body = bbs_plugin_api::MeshtasticLoRaConfig {
-            use_preset: false,
-            modem_preset: 0,
-            bandwidth: 0,
-            spread_factor: 0,
-            coding_rate: 0,
-            frequency_offset: 0.0,
-            region: 1,
-            hop_limit: 3,
-            tx_enabled: true,
-            tx_power: 17,
-            channel_num: 0,
-            override_frequency: 0.0,
-            sx126x_rx_boosted_gain: true,
-            ignore_mqtt: true,
-        };
-        let resp =
-            api_patch_meshtastic_radio_config(State(state), Extension(sysop()), Json(body)).await;
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert_eq!(
-            std::fs::read_to_string(&file).unwrap(),
-            original,
-            "config.toml must not be touched by a rejected request"
-        );
-    }
-
     /// wat8.4: newer region codes are saved by name, and an unknown one leaves
-    /// the saved region alone instead of writing "UNSET".
+    /// the saved region alone instead of writing "UNSET". The returned section
+    /// is what the file now holds.
     #[tokio::test]
     async fn meshtastic_radio_save_handles_newer_and_unknown_regions() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("config.toml");
         std::fs::write(&file, "[plugins.meshtastic.radio]\nregion = \"US\"\n").unwrap();
         let path = Some(file.to_string_lossy().into_owned());
-        let read_region = || {
-            let doc: toml::Value =
-                toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-            doc["plugins"]["meshtastic"]["radio"]["region"]
-                .as_str()
-                .map(str::to_owned)
-        };
-        save_meshtastic_radio_to_config(&path, 26, None, 3, true, true, true)
+        let saved = save_meshtastic_radio_to_config(&path, radio_save(26, None))
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(read_region().as_deref(), Some("BR_902"));
-        save_meshtastic_radio_to_config(&path, 99, None, 3, true, true, true)
+        assert_eq!(saved.region.as_deref(), Some("BR_902"));
+        let saved = save_meshtastic_radio_to_config(&path, radio_save(99, None))
             .await
+            .unwrap()
             .unwrap();
         assert_eq!(
-            read_region().as_deref(),
+            saved.region.as_deref(),
             Some("BR_902"),
             "unknown code keeps it"
         );
@@ -7655,5 +7875,324 @@ mod tests {
         assert!(doc["plugins"]["meshtastic"]["radio"]
             .get("modem_preset")
             .is_none());
+    }
+
+    /// A radio on custom settings, as the transport's snapshot reports it.
+    fn custom_radio() -> bbs_plugin_api::MeshtasticLoRaConfig {
+        bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: false,
+            modem_preset: 0,
+            bandwidth: 125,
+            spread_factor: 12,
+            coding_rate: 8,
+            frequency_offset: 0.0,
+            region: 3,
+            hop_limit: 3,
+            tx_enabled: true,
+            tx_power: 27,
+            channel_num: 0,
+            override_frequency: 869.525,
+            sx126x_rx_boosted_gain: true,
+            ignore_mqtt: true,
+        }
+    }
+
+    /// Web state with a config file holding `initial` and a mock Meshtastic
+    /// transport whose radio reports `radio`.
+    fn meshtastic_state(
+        initial: &str,
+        radio: Option<bbs_plugin_api::MeshtasticLoRaConfig>,
+    ) -> (
+        Arc<AppState>,
+        Arc<MockHost>,
+        tempfile::TempDir,
+        std::path::PathBuf,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, initial).unwrap();
+        let mock = Arc::new(MockHost::new());
+        mock.script_meshtastic(radio);
+        let host: Arc<dyn Host> = mock.clone();
+        let state = Arc::new(AppState::new(
+            host,
+            WebConfig {
+                config_path: Some(file.to_string_lossy().into_owned()),
+                ..WebConfig::default()
+            },
+        ));
+        (state, mock, dir, file)
+    }
+
+    async fn patch_radio(state: Arc<AppState>, json: &str) -> Response {
+        let body: PatchMeshtasticRadioBody = serde_json::from_str(json).unwrap();
+        api_patch_meshtastic_radio_config(State(state), Extension(sysop()), Json(body)).await
+    }
+
+    fn radio_section(file: &std::path::Path) -> toml::Value {
+        let doc: toml::Value = toml::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        doc["plugins"]["meshtastic"]["radio"].clone()
+    }
+
+    /// A custom-mode PATCH with the zeros a preset-mode radio reports is
+    /// refused before anything is saved or sent to the radio (#418).
+    #[tokio::test]
+    async fn meshtastic_radio_patch_rejects_custom_mode_with_zero_modem_values() {
+        let original = "[plugins.meshtastic.radio]\nmodem_preset = \"LONG_FAST\"\n";
+        let on_preset = bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: true,
+            bandwidth: 0,
+            spread_factor: 0,
+            coding_rate: 0,
+            ..custom_radio()
+        };
+        let (state, mock, _dir, file) = meshtastic_state(original, Some(on_preset));
+        let resp = patch_radio(state, r#"{"use_preset": false, "manage_preset": false}"#).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert!(
+            mock.meshtastic_calls().is_empty(),
+            "nothing reaches the transport"
+        );
+    }
+
+    /// e3et: a save that would write region 0 is refused with a 400, not
+    /// reported as success.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_refuses_region_unset() {
+        let unset_radio = bbs_plugin_api::MeshtasticLoRaConfig {
+            region: 0,
+            ..custom_radio()
+        };
+        let (state, mock, _dir, file) = meshtastic_state("", Some(unset_radio));
+        let resp = patch_radio(state, r#"{"region": 0, "hop_limit": 4}"#).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        assert!(mock.meshtastic_calls().is_empty());
+    }
+
+    /// wat8.2 / wat8.7: "don't manage" sends no modem fields; the radio keeps
+    /// its custom settings, the pin is removed, and the running transport is
+    /// told before the LoRa write.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_dont_manage_keeps_custom_settings() {
+        let (state, mock, _dir, file) = meshtastic_state(
+            "[plugins.meshtastic.radio]\nmodem_preset = \"LONG_FAST\"\n",
+            Some(custom_radio()),
+        );
+        let resp = patch_radio(state, r#"{"manage_preset": false, "hop_limit": 5}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(radio_section(&file).get("modem_preset").is_none());
+        let calls = mock.meshtastic_calls();
+        assert_eq!(calls.len(), 2);
+        let MockMeshtasticCall::SetAutoApply(section) = &calls[0] else {
+            panic!("the running transport is updated first: {calls:?}");
+        };
+        assert_eq!(section.modem_preset, None);
+        assert_eq!(section.hops, 5);
+        let MockMeshtasticCall::SetLora(lora) = &calls[1] else {
+            panic!("then the radio write: {calls:?}");
+        };
+        assert!(!lora.use_preset, "custom settings kept");
+        assert_eq!(lora.bandwidth, 125);
+        assert_eq!(lora.override_frequency, 869.525);
+        assert_eq!(lora.hop_limit, 5);
+        assert_eq!(lora.tx_power, 27, "fields left out keep the radio's value");
+    }
+
+    /// wat8.7: stop pinning a preset while the radio is on it. The radio stays
+    /// on the preset now, but config.toml and the running transport no longer
+    /// pin it, so a later switch to custom settings isn't undone.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_unpins_a_preset_the_radio_is_on() {
+        let on_long_fast = bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: true,
+            modem_preset: 0,
+            ..custom_radio()
+        };
+        let (state, mock, _dir, file) = meshtastic_state(
+            "[plugins.meshtastic.radio]\nmodem_preset = \"LONG_FAST\"\n",
+            Some(on_long_fast),
+        );
+        let resp = patch_radio(state, r#"{"manage_preset": false}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(radio_section(&file).get("modem_preset").is_none());
+        let calls = mock.meshtastic_calls();
+        assert!(
+            matches!(&calls[0], MockMeshtasticCall::SetAutoApply(s) if s.modem_preset.is_none())
+        );
+        assert!(
+            matches!(&calls[1], MockMeshtasticCall::SetLora(l) if l.use_preset && l.modem_preset == 0)
+        );
+    }
+
+    #[tokio::test]
+    async fn meshtastic_radio_patch_pins_a_chosen_preset() {
+        let (state, mock, _dir, file) = meshtastic_state("", Some(custom_radio()));
+        let resp = patch_radio(
+            state,
+            r#"{"manage_preset": true, "use_preset": true, "modem_preset": 3}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            radio_section(&file)["modem_preset"].as_str(),
+            Some("MEDIUM_SLOW")
+        );
+        let calls = mock.meshtastic_calls();
+        assert!(
+            matches!(&calls[0], MockMeshtasticCall::SetAutoApply(s) if s.modem_preset.as_deref() == Some("MEDIUM_SLOW"))
+        );
+        assert!(
+            matches!(&calls[1], MockMeshtasticCall::SetLora(l) if l.use_preset && l.modem_preset == 3)
+        );
+    }
+
+    /// e3et / wat8.3: when config.toml can't be written, nothing is sent to
+    /// the radio or the running transport.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_sends_nothing_when_the_save_fails() {
+        let (state, mock, dir, _file) = meshtastic_state("", Some(custom_radio()));
+        let missing = dir.path().join("missing").join("config.toml");
+        let state = Arc::new(AppState::new(
+            state.host.clone(),
+            WebConfig {
+                config_path: Some(missing.to_string_lossy().into_owned()),
+                ..WebConfig::default()
+            },
+        ));
+        let resp = patch_radio(state, r#"{"hop_limit": 4}"#).await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(mock.meshtastic_calls().is_empty());
+    }
+
+    /// wat8.2: before the radio reports its settings, a save goes to
+    /// config.toml and the running transport, and nothing to the radio.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_before_sync_saves_without_writing_the_radio() {
+        let (state, mock, _dir, file) = meshtastic_state("", None);
+        let resp = patch_radio(
+            state,
+            r#"{"manage_preset": false, "region": 1, "hop_limit": 4, "tx_enabled": true,
+                "sx126x_rx_boosted_gain": true, "ignore_mqtt": true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["applied"], false);
+        assert_eq!(body["saved"], true);
+        assert_eq!(radio_section(&file)["region"].as_str(), Some("US"));
+        let calls = mock.meshtastic_calls();
+        assert_eq!(calls.len(), 1);
+        assert!(matches!(&calls[0], MockMeshtasticCall::SetAutoApply(_)));
+    }
+
+    #[tokio::test]
+    async fn meshtastic_device_snapshot_reports_the_pinned_preset() {
+        let (state, _mock, _dir, _file) = meshtastic_state(
+            "[plugins.meshtastic.radio]\nmodem_preset = \"MEDIUM_TURBO\"\n",
+            Some(custom_radio()),
+        );
+        let resp = api_get_meshtastic_device(State(state), Extension(sysop())).await;
+        let body = body_json(resp).await;
+        assert_eq!(body["pinned_modem_preset"], 16);
+        assert_eq!(body["lora"]["bandwidth"], 125);
+    }
+
+    /// wat8.7: a body that says nothing about the modem leaves the pin alone,
+    /// whatever mode the radio is in.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_without_modem_fields_keeps_the_pin() {
+        let (state, mock, _dir, file) = meshtastic_state(
+            "[plugins.meshtastic.radio]\nmodem_preset = \"LONG_FAST\"\n",
+            Some(custom_radio()),
+        );
+        let resp = patch_radio(state, r#"{"hop_limit": 5}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            radio_section(&file)["modem_preset"].as_str(),
+            Some("LONG_FAST")
+        );
+        let calls = mock.meshtastic_calls();
+        assert!(
+            matches!(&calls[0], MockMeshtasticCall::SetAutoApply(s) if s.modem_preset.as_deref() == Some("LONG_FAST"))
+        );
+        // And the reverse: no pin stays no pin on a radio that is on a preset.
+        let on_preset = bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: true,
+            ..custom_radio()
+        };
+        let (state, _mock, _dir, file) = meshtastic_state("", Some(on_preset));
+        let resp = patch_radio(state, r#"{"hop_limit": 5}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(radio_section(&file).get("modem_preset").is_none());
+    }
+
+    #[tokio::test]
+    async fn meshtastic_radio_patch_refuses_an_unknown_preset() {
+        let (state, mock, _dir, file) = meshtastic_state("", Some(custom_radio()));
+        let resp = patch_radio(
+            state,
+            r#"{"manage_preset": true, "use_preset": true, "modem_preset": 99}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "");
+        assert!(mock.meshtastic_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn meshtastic_radio_patch_refuses_manage_without_a_preset() {
+        let (state, mock, _dir, _file) = meshtastic_state("", Some(custom_radio()));
+        let resp = patch_radio(state, r#"{"manage_preset": true}"#).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(mock.meshtastic_calls().is_empty());
+    }
+
+    /// e3et: with no config file, the running transport isn't changed (the
+    /// file it mirrors didn't change either).
+    #[tokio::test]
+    async fn meshtastic_radio_patch_without_a_config_file_leaves_the_running_copy() {
+        let mock = Arc::new(MockHost::new());
+        mock.script_meshtastic(Some(custom_radio()));
+        let host: Arc<dyn Host> = mock.clone();
+        let state = Arc::new(AppState::new(
+            host,
+            WebConfig {
+                config_path: Some(String::new()),
+                ..WebConfig::default()
+            },
+        ));
+        let resp = patch_radio(state, r#"{"hop_limit": 5}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["saved"], false);
+        let calls = mock.meshtastic_calls();
+        assert_eq!(calls.len(), 1, "only the radio write: {calls:?}");
+        assert!(matches!(&calls[0], MockMeshtasticCall::SetLora(_)));
+    }
+
+    /// wat8.5: an unknown preset is refused by validation itself (not only by
+    /// the manage_preset rule), but the radio's own unknown preset passes.
+    #[tokio::test]
+    async fn meshtastic_radio_patch_validates_presets_without_manage_preset() {
+        let (state, mock, _dir, _file) = meshtastic_state("", Some(custom_radio()));
+        let resp = patch_radio(state, r#"{"use_preset": true, "modem_preset": 99}"#).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(mock.meshtastic_calls().is_empty());
+
+        let newer = bbs_plugin_api::MeshtasticLoRaConfig {
+            use_preset: true,
+            modem_preset: 17,
+            ..custom_radio()
+        };
+        let (state, mock, _dir, file) = meshtastic_state("", Some(newer));
+        let resp = patch_radio(state, r#"{"manage_preset": false, "hop_limit": 4}"#).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(radio_section(&file).get("modem_preset").is_none());
+        let calls = mock.meshtastic_calls();
+        assert!(
+            matches!(&calls[1], MockMeshtasticCall::SetLora(l) if l.use_preset && l.modem_preset == 17)
+        );
     }
 }
